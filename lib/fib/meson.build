@@ -7,9 +7,15 @@ sources = files(
         'pctrie.c',
         'rte_fib.c',
         'rte_fib6.c',
+        'rte_fib_pool.c',
         'trie.c',
 )
-headers = files('rte_fib.h', 'rte_fib6.h', 'rte_fib_pctrie.h')
+headers = files(
+        'rte_fib.h',
+        'rte_fib6.h',
+        'rte_fib_pctrie.h',
+        'rte_fib_pool.h',
+)
 deps += ['rib']
 deps += ['rcu']
 deps += ['net']

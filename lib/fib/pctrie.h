@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/queue.h>
 
 #include <rte_branch_prediction.h>
 #include <rte_byteorder.h>
@@ -17,6 +18,8 @@
 #include <rte_ip6.h>
 #include <rte_rcu_qsbr.h>
 #include <rte_stdatomic.h>
+
+#include <rte_fib_pool.h>
 
 /*
  * Path-compressed trie: the longest prefix match table of the RTE_FIB_PCTRIE
@@ -106,7 +109,7 @@ enum {
 struct pctrie_nodes {
 	void *free;		/* free nodes, chained through their link */
 	uint32_t n_free;
-	uint64_t used;		/* in the table */
+	uint64_t used;		/* in the tables */
 	uint64_t waiting;	/* removed, waiting for the lookups */
 	uint64_t total;		/* cut from the chunks so far */
 };
@@ -116,9 +119,22 @@ struct pctrie_chunk {
 	uint8_t kind;
 };
 
-/* Nodes of one table, cut in chunks that each hold one kind of node. */
-struct pctrie_pool {
+struct pctrie_tbl;
+
+/*
+ * Pool of type RTE_FIB_POOL_PCTRIE: nodes of the tables of one or more FIBs,
+ * cut in chunks that each hold one kind of node. The caller serializes the
+ * updates of all these tables.
+ */
+struct rte_fib_pool {
+	enum rte_fib_pool_type type;
+	uint32_t refcnt;	/* the creator, and one per table */
+	TAILQ_HEAD(, pctrie_tbl) tables;
+	struct rte_rcu_qsbr *v;		/* RCU QSBR variable of its tables */
+	/* removed nodes of its tables, waiting for the lookups */
+	struct rte_rcu_qsbr_list wait;
 	uint8_t *mem;
+	size_t size;		/* bytes of mem */
 	struct pctrie_chunk *chunks;	/* one per chunk of mem */
 	uint32_t nb_chunks;
 	uint32_t used_chunks;
@@ -133,9 +149,8 @@ struct pctrie_tbl {
 	bool rcu_sync;
 	struct rte_rcu_qsbr *v;
 	uint64_t def_nh;
-	struct pctrie_pool pool;
-	/* removed nodes, waiting for the lookups */
-	struct rte_rcu_qsbr_list wait;
+	struct rte_fib_pool *pool;
+	TAILQ_ENTRY(pctrie_tbl) next;	/* in the tables of the pool */
 	/* indexed by the first root_bits of the key */
 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
 };
@@ -207,6 +222,15 @@ pctrie_walk(const struct pctrie_tbl *t, uint64_t e, const uint8_t *key)
 	return PCTRIE_NH(e);
 }
 
+struct rte_fib_pool *
+pctrie_pool_create(const char *name, int socket_id, size_t max_size);
+
+void
+pctrie_pool_release(struct rte_fib_pool *p);
+
+void
+pctrie_pool_get_stats(struct rte_fib_pool *p, struct rte_fib_pool_stats *stats);
+
 struct rte_fib_pctrie_conf;
 
 struct pctrie_tbl *
@@ -247,17 +271,18 @@ pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
 struct pctrie_check {
 	uint64_t groups;	/* groups in the table */
 	uint64_t skips;		/* skips in the table */
-	uint64_t waiting;	/* removed nodes waiting for the lookups */
-	uint64_t free_groups;	/* groups that can be taken at once */
-	uint64_t free_skips;	/* skips that can be taken at once */
+	uint64_t waiting;	/* removed from the tables, waiting for the lookups */
+	uint64_t free_groups;	/* groups of the pool that can be taken at once */
+	uint64_t free_skips;	/* skips of the pool that can be taken at once */
 	uint64_t digest;	/* equal for two tables of the same shape */
 };
 
 /*
- * Walk a whole table and check that it has the shape its definition gives:
- * no group that should be a skip, no skip that should be merged or removed,
- * leaves consistent with the depth of their slot, node counts equal to the
- * counters of the pool. Returns 0, or -EINVAL after logging what is wrong.
+ * Walk the tables of a pool and check that each has the shape its definition
+ * gives: no group that should be a skip, no skip that should be merged or
+ * removed, leaves consistent with the depth of their slot. Check that the
+ * nodes found and waiting are those counted by the pool, and that no node is
+ * lost. Returns 0, or -EINVAL after logging what is wrong.
  */
 __rte_internal
 int

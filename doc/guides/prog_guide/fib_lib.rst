@@ -160,7 +160,8 @@ The configuration is given by ``pctrie.conf`` in ``rte_fib_conf``
 or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
 
 ``max_size``
-   The memory of the nodes in bytes, taken when the FIB is created.
+   The memory of the nodes in bytes, taken when the FIB is created,
+   for a pool private to the FIB. It must be 0 with a shared pool.
 
 ``flags``
    No flag is defined yet: it must be 0.
@@ -170,23 +171,42 @@ or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
    or 0 for the default, 24 bits.
    The root array takes 8 bytes per entry.
 
-An add that needs nodes the FIB cannot provide fails with ``-ENOSPC``
+``pool``
+   A pool of type ``RTE_FIB_POOL_PCTRIE`` shared with other FIBs,
+   or NULL for a private pool.
+
+A pool of type ``RTE_FIB_POOL_PCTRIE`` created by ``rte_fib_pool_create()``
+can be shared by any number of IPv4 and IPv6 FIBs.
+It lives until it is released by ``rte_fib_pool_free()``
+and its last FIB is freed.
+``rte_fib_pool_get_stats()`` reports the memory of the nodes in use,
+of the nodes waiting for the readers, and of the pool.
+A pool has no lock: the application must serialize the calls
+that create, change or free the FIBs sharing a pool,
+and the calls on the pool itself.
+A FIB that is freed gives its nodes back to the pool at once.
+
+An add that needs nodes the pool cannot provide fails with ``-ENOSPC``
 and leaves the FIB unchanged.
 Next hop changes and adds that need no node never fail.
-The nodes that deletes may need are kept aside, so deletes never fail.
+The nodes that the deletes of all the FIBs of a pool may need are kept aside,
+so deletes never fail.
 
 With an RCU QSBR variable attached by ``rte_fib_rcu_qsbr_add()``
 or ``rte_fib6_rcu_qsbr_add()``, the nodes removed by an update wait
 in a deferred free list of the RCU library until the readers report
 a quiescent state, and are never dropped.
-When a node is needed and every free node still waits for the readers,
-the update blocks until they report a quiescent state.
+When a node is needed and every free node of the pool still waits
+for the readers, the update blocks until they report a quiescent state.
 The ``dq_size``, ``reclaim_thd`` and ``reclaim_max`` fields are not used.
 An update may wait for the readers, whatever the RCU mode:
 the thread that updates a FIB must not be an online reader
 of its RCU QSBR variable.
 
-Without an RCU QSBR variable, a node removed by an update
+The FIBs sharing a pool take one RCU QSBR variable,
+until the last of them is freed: attaching another one fails with ``-EINVAL``.
+
+Without an RCU QSBR variable on its pool, a node removed by an update
 is free again before the update returns, and may be reused or given back:
 no lookup may run on the FIB while it is updated.
 
