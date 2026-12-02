@@ -28,6 +28,7 @@
 #include <stdint.h>
 
 #include <rte_common.h>
+#include <rte_compat.h>
 #include <rte_debug.h>
 #include <rte_atomic.h>
 #include <rte_ring.h>
@@ -819,6 +820,216 @@ rte_rcu_qsbr_dq_reclaim(struct rte_rcu_qsbr_dq *dq, unsigned int n,
  */
 int
 rte_rcu_qsbr_dq_delete(struct rte_rcu_qsbr_dq *dq);
+
+/*
+ * Deferred free list.
+ *
+ * A list of objects removed from a lock-free data structure, waiting for
+ * their readers before they are freed. Unlike a defer queue, the list has no
+ * capacity: it is chained through a link embedded in each object, so adding
+ * an object never fails and never waits.
+ *
+ * The writer adds the objects it removed, then seals them as one batch with
+ * rte_rcu_qsbr_list_seal(): a batch shares one grace period. The objects of a
+ * batch are freed by rte_rcu_qsbr_list_reclaim() once every reader has
+ * reported a quiescent state after the batch was sealed.
+ *
+ * A list is not thread safe: the writers of a list must be serialized.
+ */
+
+/**
+ * Number of sealed batches a list tracks separately. Two are enough for the
+ * frees to go on: the oldest batch keeps its token, while the newest one takes
+ * the further batches.
+ */
+#define RTE_RCU_QSBR_LIST_BATCHES 2
+
+/**
+ * Link of an object in a deferred free list.
+ *
+ * It is embedded in the object, in a place that the readers of the object
+ * never read: they may still be reading the object while it is in the list.
+ */
+struct rte_rcu_qsbr_list_node {
+	struct rte_rcu_qsbr_list_node *next; /**< @internal Next object. */
+};
+
+/**
+ * Callback freeing an object of a deferred free list.
+ *
+ * A list has one callback for all its objects. A writer that removes objects
+ * of several kinds finds the kind from the object, or uses one list per kind.
+ *
+ * @param arg
+ *   Argument given to rte_rcu_qsbr_list_init().
+ * @param node
+ *   Link of the object. No reader holds a reference to the object any more.
+ */
+typedef void (*rte_rcu_qsbr_list_free_t)(void *arg,
+		struct rte_rcu_qsbr_list_node *node);
+
+/** @internal A sealed batch: the objects up to last wait for token. */
+struct rte_rcu_qsbr_list_batch {
+	uint64_t token;
+	struct rte_rcu_qsbr_list_node *last;
+	uint64_t count;
+};
+
+/**
+ * Deferred free list. Its fields are internal: use the functions below.
+ */
+struct rte_rcu_qsbr_list {
+	struct rte_rcu_qsbr *v;
+	rte_rcu_qsbr_list_free_t free_fn;
+	void *free_arg;
+	struct rte_rcu_qsbr_list_node *head; /**< Oldest object. */
+	struct rte_rcu_qsbr_list_node *tail; /**< Newest object. */
+	uint64_t count; /**< Objects in the list. */
+	uint64_t open_count; /**< Objects added since the last seal. */
+	unsigned int nb_batches;
+	struct rte_rcu_qsbr_list_batch batch[RTE_RCU_QSBR_LIST_BATCHES];
+};
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Initialize a deferred free list.
+ *
+ * @param list
+ *   List to initialize.
+ * @param v
+ *   QS variable of the readers of the objects, or NULL when the objects have
+ *   no concurrent reader: a batch can then be freed as soon as it is sealed.
+ * @param free_fn
+ *   Callback freeing one object.
+ * @param arg
+ *   Argument passed to free_fn.
+ * @return
+ *   On success - 0
+ *   On error - 1 with error code set in rte_errno.
+ *   Possible rte_errno codes are:
+ *   - EINVAL - list or free_fn is NULL
+ */
+__rte_experimental
+int
+rte_rcu_qsbr_list_init(struct rte_rcu_qsbr_list *list, struct rte_rcu_qsbr *v,
+		rte_rcu_qsbr_list_free_t free_fn, void *arg);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Add an object to the open batch of a deferred free list.
+ *
+ * The object must already be unreachable for new readers.
+ *
+ * @param list
+ *   Deferred free list.
+ * @param node
+ *   Link embedded in the object.
+ * @return
+ *   On success - 0
+ *   On error - 1 with error code set in rte_errno.
+ *   Possible rte_errno codes are:
+ *   - EINVAL - NULL parameter
+ */
+__rte_experimental
+int
+rte_rcu_qsbr_list_add(struct rte_rcu_qsbr_list *list,
+		struct rte_rcu_qsbr_list_node *node);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Seal the open batch of a deferred free list.
+ *
+ * The objects added since the last seal start one grace period together.
+ * When RTE_RCU_QSBR_LIST_BATCHES batches are already sealed, the objects join
+ * the newest one, which then waits for this new grace period.
+ * Nothing is done when no object was added.
+ *
+ * @param list
+ *   Deferred free list.
+ */
+__rte_experimental
+void
+rte_rcu_qsbr_list_seal(struct rte_rcu_qsbr_list *list);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Free the objects whose grace period is over, oldest first.
+ *
+ * It does not wait: it stops at the first sealed batch a reader may still
+ * be reading. The objects of the open batch are not freed.
+ *
+ * @param list
+ *   Deferred free list.
+ * @return
+ *   Number of objects freed.
+ */
+__rte_experimental
+uint64_t
+rte_rcu_qsbr_list_reclaim(struct rte_rcu_qsbr_list *list);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Seal the open batch, wait for the readers and free every object.
+ *
+ * It blocks until all the readers of the QS variable have reported a
+ * quiescent state. It must not be called by a thread that is a registered
+ * and online reader of this QS variable.
+ *
+ * @param list
+ *   Deferred free list.
+ * @return
+ *   Number of objects freed.
+ */
+__rte_experimental
+uint64_t
+rte_rcu_qsbr_list_flush(struct rte_rcu_qsbr_list *list);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Free every object without waiting for the readers.
+ *
+ * The caller guarantees that no reader holds a reference to any object of
+ * the list, for example because the data structure they were removed from
+ * can no longer be reached. Other readers of the QS variable may still run.
+ *
+ * @param list
+ *   Deferred free list.
+ * @return
+ *   Number of objects freed.
+ */
+__rte_experimental
+uint64_t
+rte_rcu_qsbr_list_drain(struct rte_rcu_qsbr_list *list);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Number of objects in a deferred free list, sealed or not.
+ *
+ * @param list
+ *   Deferred free list.
+ * @return
+ *   Number of objects waiting to be freed.
+ */
+__rte_experimental
+static inline uint64_t
+rte_rcu_qsbr_list_count(const struct rte_rcu_qsbr_list *list)
+{
+	return list->count;
+}
 
 #ifdef __cplusplus
 }
