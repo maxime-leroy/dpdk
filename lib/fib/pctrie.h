@@ -107,7 +107,8 @@ enum {
 
 /* Nodes of one kind. */
 struct pctrie_nodes {
-	void *free;		/* free nodes, chained through their link */
+	uint32_t first_free;	/* lowest chunk with free nodes, UINT32_MAX: none */
+	uint32_t n_empty;	/* chunks whose nodes are all free */
 	uint32_t n_free;
 	uint64_t used;		/* in the tables */
 	uint64_t waiting;	/* removed, waiting for the lookups */
@@ -118,7 +119,9 @@ struct pctrie_nodes {
 #define PCTRIE_CHUNK_SIZE	(64 * 1024)
 
 struct pctrie_chunk {
-	uint8_t *mem;
+	uint8_t *mem;		/* NULL: given back to the system */
+	void *free;		/* free nodes, chained through their link */
+	uint32_t n_free;
 	uint8_t kind;
 };
 
@@ -138,9 +141,10 @@ struct rte_fib_pool {
 	struct rte_rcu_qsbr_list wait;
 	int socket_id;
 	size_t max_size;	/* most memory of the chunks, 0: no limit */
-	struct pctrie_chunk *chunks;	/* taken so far */
-	uint32_t nb_chunks;
+	struct pctrie_chunk *chunks;
+	uint32_t nb_chunks;	/* entries of chunks in use, given back or not */
 	uint32_t chunks_cap;	/* entries of chunks */
+	uint32_t live_chunks;	/* chunks not given back */
 	struct pctrie_nodes kind[PCTRIE_KINDS];
 };
 

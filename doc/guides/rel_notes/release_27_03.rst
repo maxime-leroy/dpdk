@@ -69,7 +69,7 @@ New Features
   A host route costs one 64-byte node instead of a chain of 256-entry groups,
   and the structure only depends on the set of routes.
   The nodes come from a pool that IPv4 and IPv6 FIBs can share,
-  and that takes memory when nodes are needed.
+  and that takes memory when nodes are needed and gives it back once unused.
 
 
 Removed Items

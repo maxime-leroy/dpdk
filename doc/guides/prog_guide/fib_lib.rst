@@ -177,6 +177,10 @@ or NULL for the defaults:
    or NULL for a private pool.
 
 A pool takes memory by chunks when nodes are needed, up to its limit if any.
+It gives back the chunks whose nodes are all free,
+but one of each kind and those holding the nodes the deletes may need.
+Nodes removed while lookups may still read them
+keep their chunk until the readers have reported a quiescent state.
 A pool of type ``RTE_FIB_POOL_PCTRIE`` created by ``rte_fib_pool_create()``
 can be shared by any number of IPv4 and IPv6 FIBs.
 It lives until it is released by ``rte_fib_pool_free()``

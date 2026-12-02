@@ -72,6 +72,10 @@ skip_bytes(const struct pctrie_skip *s, unsigned int b)
 
 /*
  * Node pool.
+ *
+ * Each chunk keeps its own free nodes. Nodes are taken from the lowest chunk
+ * that has free ones, so that the highest chunks empty first and can be given
+ * back.
  */
 
 /* The chunk of a node of any kind. */
@@ -83,25 +87,60 @@ chunk_of(const struct rte_fib_pool *p, const void *node)
 	return &p->chunks[n->chunk];
 }
 
+/* Nodes of kind k in a chunk. */
+static inline uint32_t
+per_chunk(unsigned int k)
+{
+	return PCTRIE_CHUNK_SIZE / node_size[k];
+}
+
+/* The lowest chunk with free nodes of kind k from index i on. */
+static uint32_t
+pool_next_free(const struct rte_fib_pool *p, unsigned int k, uint32_t i)
+{
+	for (; i < p->nb_chunks; i++) {
+		const struct pctrie_chunk *c = &p->chunks[i];
+
+		if (c->mem != NULL && c->kind == k && c->n_free != 0)
+			return i;
+	}
+	return UINT32_MAX;
+}
+
+/* A node is free: give it back to its chunk. */
 static void
 pool_put(struct rte_fib_pool *p, void *node)
 {
-	struct pctrie_nodes *n = &p->kind[chunk_of(p, node)->kind];
+	struct pctrie_chunk *c = chunk_of(p, node);
+	struct pctrie_nodes *n = &p->kind[c->kind];
+	uint32_t i = c - p->chunks;
 	union pctrie_link *l = node;
 
-	l->free_next = n->free;
-	n->free = node;
+	l->free_next = c->free;
+	c->free = node;
+	if (++c->n_free == per_chunk(c->kind))
+		n->n_empty++;
+	if (i < n->first_free)
+		n->first_free = i;
 	n->n_free++;
 }
 
+/* Take a free node of kind k, which the caller knows exists. */
 static void *
 pool_take(struct rte_fib_pool *p, unsigned int k)
 {
 	struct pctrie_nodes *n = &p->kind[k];
-	union pctrie_link *l = n->free;
+	struct pctrie_chunk *c;
+	union pctrie_link *l;
 
-	RTE_VERIFY(l != NULL);
-	n->free = l->free_next;
+	RTE_VERIFY(n->n_free != 0);
+	c = &p->chunks[n->first_free];
+	if (c->n_free == per_chunk(k))
+		n->n_empty--;
+	l = c->free;
+	c->free = l->free_next;
+	if (--c->n_free == 0)
+		n->first_free = pool_next_free(p, k, n->first_free + 1);
 	n->n_free--;
 	n->used++;
 	return l;
@@ -112,12 +151,19 @@ static bool
 pool_carve(struct rte_fib_pool *p, unsigned int k)
 {
 	uint8_t *mem;
-	uint32_t off;
+	uint32_t i, x;
 
 	if (p->max_size != 0 &&
-			(size_t)(p->nb_chunks + 1) * PCTRIE_CHUNK_SIZE > p->max_size)
+			(size_t)(p->live_chunks + 1) * PCTRIE_CHUNK_SIZE > p->max_size)
 		return false;
-	if (p->nb_chunks == p->chunks_cap) {
+	/* the entry of a chunk given back, when there is one, or a new one */
+	i = p->nb_chunks;
+	if (p->live_chunks < p->nb_chunks) {
+		for (i = 0; i < p->nb_chunks; i++)
+			if (p->chunks[i].mem == NULL)
+				break;
+	}
+	if (i == p->chunks_cap) {
 		uint32_t cap = RTE_MAX(16u, 2 * p->chunks_cap);
 		struct pctrie_chunk *chunks = rte_realloc_socket(p->chunks,
 			cap * sizeof(*chunks), 0, p->socket_id);
@@ -131,17 +177,38 @@ pool_carve(struct rte_fib_pool *p, unsigned int k)
 				p->socket_id);
 	if (mem == NULL)
 		return false;
-	p->chunks[p->nb_chunks].mem = mem;
-	p->chunks[p->nb_chunks].kind = k;
-	for (off = 0; off + node_size[k] <= PCTRIE_CHUNK_SIZE; off += node_size[k]) {
-		struct pctrie_node *n = (struct pctrie_node *)(mem + off);
+	if (i == p->nb_chunks)
+		p->nb_chunks++;
+	p->live_chunks++;
+	p->chunks[i] = (struct pctrie_chunk){ .mem = mem, .kind = k };
+	for (x = 0; x < per_chunk(k); x++) {
+		struct pctrie_node *n = (struct pctrie_node *)(mem + x * node_size[k]);
 
-		n->chunk = p->nb_chunks;
+		n->chunk = i;
 		pool_put(p, n);
-		p->kind[k].total++;
 	}
-	p->nb_chunks++;
+	p->kind[k].total += per_chunk(k);
 	return true;
+}
+
+/* Give a chunk whose nodes are all free back to the system. */
+static void
+pool_give_back(struct rte_fib_pool *p, uint32_t i)
+{
+	struct pctrie_chunk *c = &p->chunks[i];
+	unsigned int k = c->kind;
+	struct pctrie_nodes *n = &p->kind[k];
+
+	n->n_free -= c->n_free;
+	n->total -= per_chunk(k);
+	n->n_empty--;
+	p->live_chunks--;
+	rte_free(c->mem);
+	*c = (struct pctrie_chunk){ .mem = NULL };
+	if (n->first_free == i)
+		n->first_free = pool_next_free(p, k, i + 1);
+	while (p->nb_chunks > 0 && p->chunks[p->nb_chunks - 1].mem == NULL)
+		p->nb_chunks--;
 }
 
 /* A node removed from a table has waited long enough: it is free again. */
@@ -210,12 +277,21 @@ pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS],
 }
 
 /*
+ * A delete must never fail, yet it takes skips: a group left with one branch
+ * becomes a skip, two skips in a row become one. The pool therefore keeps,
+ * free or waiting for the lookups, 2 skips for each group and 1 for each skip
+ * of its tables, counting the nodes an add may take.
+ */
+static uint64_t
+skips_kept(const struct rte_fib_pool *p)
+{
+	return ADD_SKIPS + 2 * (p->kind[PCTRIE_K_GROUP].used + ADD_GROUPS) +
+		p->kind[PCTRIE_K_SKIP].used + ADD_SKIPS;
+}
+
+/*
  * Secure the nodes of an add before the table changes, so that a refused add
  * leaves it untouched.
- *
- * A delete must never fail, yet it takes skips: a group left with one branch
- * becomes a skip, two skips in a row become one. An add therefore also keeps
- * 2 skips for each group and 1 for each skip of the tables of the pool.
  */
 static bool
 add_reserve(struct pctrie_tbl *t)
@@ -224,11 +300,31 @@ add_reserve(struct pctrie_tbl *t)
 		[PCTRIE_K_GROUP] = ADD_GROUPS,
 		[PCTRIE_K_SKIP] = ADD_SKIPS,
 	};
-	const struct pctrie_nodes *n = t->pool->kind;
 
-	return pool_reserve(t, need, ADD_SKIPS +
-		2 * (n[PCTRIE_K_GROUP].used + ADD_GROUPS) +
-		n[PCTRIE_K_SKIP].used + ADD_SKIPS);
+	return pool_reserve(t, need, skips_kept(t->pool));
+}
+
+/*
+ * Give back the chunks whose nodes are all free, but one of each kind for the
+ * next updates, and the skips the deletes may need.
+ */
+static void
+pool_shrink(struct rte_fib_pool *p)
+{
+	const struct pctrie_nodes *s = &p->kind[PCTRIE_K_SKIP];
+	uint32_t i = p->nb_chunks;
+
+	while (i-- > 0 && (p->kind[PCTRIE_K_GROUP].n_empty > 1 || s->n_empty > 1)) {
+		const struct pctrie_chunk *c = &p->chunks[i];
+
+		if (c->mem == NULL || c->n_free != per_chunk(c->kind) ||
+				p->kind[c->kind].n_empty <= 1)
+			continue;
+		if (c->kind == PCTRIE_K_SKIP && s->n_free + s->waiting <
+				per_chunk(PCTRIE_K_SKIP) + skips_kept(p))
+			continue;
+		pool_give_back(p, i);
+	}
 }
 
 /* add_reserve() has kept the skips of every possible delete. */
@@ -749,7 +845,8 @@ check_chunk(const struct check_ctx *ctx, const void *node, unsigned int k)
 	const struct rte_fib_pool *p = ctx->t->pool;
 	const struct pctrie_node *n = node;
 
-	return n->chunk < p->nb_chunks && p->chunks[n->chunk].kind == k;
+	return n->chunk < p->nb_chunks && p->chunks[n->chunk].mem != NULL &&
+		p->chunks[n->chunk].kind == k;
 }
 
 static void
@@ -830,6 +927,57 @@ check_table(struct check_ctx *ctx)
 		check_slot(ctx, ld(&ctx->t->root[i]), ctx->t->root_bits);
 }
 
+/* The free nodes of each chunk, and the counters of the pool about them. */
+static void
+check_chunks(struct check_ctx *ctx, const struct rte_fib_pool *p)
+{
+	uint32_t first[PCTRIE_KINDS] = { UINT32_MAX, UINT32_MAX };
+	uint32_t empty[PCTRIE_KINDS] = { 0 }, live[PCTRIE_KINDS] = { 0 };
+	uint64_t n_free[PCTRIE_KINDS] = { 0 };
+	unsigned int k;
+	uint32_t i;
+
+	for (i = 0; i < p->nb_chunks; i++) {
+		const struct pctrie_chunk *c = &p->chunks[i];
+		const union pctrie_link *l;
+		uint32_t n = 0;
+
+		if (c->mem == NULL)
+			continue;
+		k = c->kind;
+		live[k]++;
+		for (l = c->free; l != NULL && n <= per_chunk(k); l = l->free_next) {
+			CHECK(ctx, (const uint8_t *)l >= c->mem &&
+				(const uint8_t *)l < c->mem + PCTRIE_CHUNK_SIZE &&
+				((const struct pctrie_node *)l)->chunk == i,
+				"chunk %u: free node of another chunk", i);
+			n++;
+		}
+		CHECK(ctx, n == c->n_free, "chunk %u: %u free nodes, %u counted",
+			i, n, c->n_free);
+		n_free[k] += n;
+		empty[k] += n == per_chunk(k);
+		if (n != 0 && first[k] == UINT32_MAX)
+			first[k] = i;
+	}
+	CHECK(ctx, p->nb_chunks == 0 || p->chunks[p->nb_chunks - 1].mem != NULL,
+		"chunk entries left after the last chunk");
+	CHECK(ctx, live[0] + live[1] == p->live_chunks, "%u chunks, %u counted",
+		live[0] + live[1], p->live_chunks);
+	for (k = 0; k < PCTRIE_KINDS; k++) {
+		const struct pctrie_nodes *n = &p->kind[k];
+
+		CHECK(ctx, live[k] * per_chunk(k) == n->total,
+			"kind %u: nodes of the chunks not counted by the pool", k);
+		CHECK(ctx, n_free[k] == n->n_free,
+			"kind %u: free nodes not counted by the pool", k);
+		CHECK(ctx, empty[k] == n->n_empty,
+			"kind %u: empty chunks not counted by the pool", k);
+		CHECK(ctx, first[k] == n->first_free,
+			"kind %u: first chunk with free nodes lost", k);
+	}
+}
+
 RTE_EXPORT_INTERNAL_SYMBOL(rte_fib_pctrie_check)
 int
 rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
@@ -865,10 +1013,15 @@ rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
 		"groups lost: %" PRIu64 " used, %u free, %" PRIu64 " waiting, "
 		"%" PRIu64 " in the pool",
 		g->used, g->n_free, g->waiting, g->total);
+	CHECK(&all, s->n_free + s->waiting >= 2 * g->used + s->used,
+		"%u free and %" PRIu64 " waiting skips: deletes may fail with %"
+		PRIu64 " groups and %" PRIu64 " skips",
+		s->n_free, s->waiting, g->used, s->used);
 	CHECK(&all, s->used + s->n_free + s->waiting == s->total,
 		"skips lost: %" PRIu64 " used, %u free, %" PRIu64 " waiting, "
 		"%" PRIu64 " in the pool",
 		s->used, s->n_free, s->waiting, s->total);
+	check_chunks(&all, p);
 	ctx.res.waiting = all.res.waiting;
 	ctx.res.free_groups = g->n_free;
 	ctx.res.free_skips = s->n_free;
@@ -885,6 +1038,7 @@ struct rte_fib_pool *
 pctrie_pool_create(const char *name, int socket_id, size_t max_size)
 {
 	struct rte_fib_pool *p;
+	unsigned int k;
 
 	RTE_BUILD_BUG_ON(sizeof(struct pctrie_skip) != RTE_CACHE_LINE_MIN_SIZE);
 	RTE_BUILD_BUG_ON(sizeof(struct pctrie_group) !=
@@ -909,6 +1063,8 @@ pctrie_pool_create(const char *name, int socket_id, size_t max_size)
 	p->type = RTE_FIB_POOL_PCTRIE;
 	p->socket_id = socket_id;
 	p->max_size = max_size;
+	for (k = 0; k < PCTRIE_KINDS; k++)
+		p->kind[k].first_free = UINT32_MAX;
 	p->refcnt = 1;
 	TAILQ_INIT(&p->tables);
 	rte_rcu_qsbr_list_init(&p->wait, NULL, wait_done, p);
@@ -937,7 +1093,7 @@ pctrie_pool_get_stats(struct rte_fib_pool *p, struct rte_fib_pool_stats *stats)
 		stats->used += p->kind[k].used * node_size[k];
 		stats->waiting += p->kind[k].waiting * node_size[k];
 	}
-	stats->size = (size_t)p->nb_chunks * PCTRIE_CHUNK_SIZE;
+	stats->size = (size_t)p->live_chunks * PCTRIE_CHUNK_SIZE;
 	stats->max_size = p->max_size;
 }
 
@@ -1020,6 +1176,7 @@ pctrie_free(void *dp)
 		rte_rcu_qsbr_list_init(&p->wait, NULL, wait_done, p);
 		p->v = NULL;
 	}
+	pool_shrink(p);
 	pctrie_pool_release(p);
 	rte_free(t);
 }
@@ -1491,6 +1648,7 @@ update(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 		rte_rcu_qsbr_list_flush(&t->pool->wait);
 	else
 		rte_rcu_qsbr_list_seal(&t->pool->wait);
+	pool_shrink(t->pool);
 	return ret;
 }
 
