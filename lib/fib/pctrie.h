@@ -114,8 +114,11 @@ struct pctrie_nodes {
 	uint64_t total;		/* cut from the chunks so far */
 };
 
-/* Memory cut into nodes of one kind at once. */
+/* Memory taken from the system at once, and cut into nodes of one kind. */
+#define PCTRIE_CHUNK_SIZE	(64 * 1024)
+
 struct pctrie_chunk {
+	uint8_t *mem;
 	uint8_t kind;
 };
 
@@ -123,8 +126,8 @@ struct pctrie_tbl;
 
 /*
  * Pool of type RTE_FIB_POOL_PCTRIE: nodes of the tables of one or more FIBs,
- * cut in chunks that each hold one kind of node. The caller serializes the
- * updates of all these tables.
+ * cut in chunks taken when nodes are needed. The caller serializes the updates
+ * of all these tables.
  */
 struct rte_fib_pool {
 	enum rte_fib_pool_type type;
@@ -133,11 +136,11 @@ struct rte_fib_pool {
 	struct rte_rcu_qsbr *v;		/* RCU QSBR variable of its tables */
 	/* removed nodes of its tables, waiting for the lookups */
 	struct rte_rcu_qsbr_list wait;
-	uint8_t *mem;
-	size_t size;		/* bytes of mem */
-	struct pctrie_chunk *chunks;	/* one per chunk of mem */
+	int socket_id;
+	size_t max_size;	/* most memory of the chunks, 0: no limit */
+	struct pctrie_chunk *chunks;	/* taken so far */
 	uint32_t nb_chunks;
-	uint32_t used_chunks;
+	uint32_t chunks_cap;	/* entries of chunks */
 	struct pctrie_nodes kind[PCTRIE_KINDS];
 };
 

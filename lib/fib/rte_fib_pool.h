@@ -54,9 +54,9 @@ struct rte_fib_pool_conf {
 	/** Type of the pool. */
 	enum rte_fib_pool_type type;
 	/**
-	 * Memory of the pool in bytes, taken when the pool is created.
-	 * A pool of type RTE_FIB_POOL_PCTRIE takes at least
-	 * RTE_FIB_PCTRIE_MIN_SIZE.
+	 * Most memory the pool may take in bytes, or 0 for no limit. The
+	 * memory is taken when nodes are needed. The limit of a pool of type
+	 * RTE_FIB_POOL_PCTRIE is at least RTE_FIB_PCTRIE_MIN_SIZE.
 	 */
 	size_t max_size;
 };
@@ -71,7 +71,7 @@ struct rte_fib_pool_stats {
 	size_t used;		/**< Memory of the nodes in the FIBs. */
 	size_t waiting;		/**< Memory of nodes removed, waiting for the readers. */
 	size_t size;		/**< Memory taken from the system. */
-	size_t max_size;	/**< Most memory the pool may take. */
+	size_t max_size;	/**< Most memory the pool may take, 0 for no limit. */
 };
 
 /**

@@ -308,11 +308,6 @@ test_invalid(void)
 	uint8_t k[KEY_MAX] = {10};
 	struct tfib f;
 
-	conf.pctrie.conf = NULL;
-	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
-		"FIB created without a configuration");
-	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
-	conf.pctrie.conf = &pconf;
 	pconf.max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1;
 	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
 		"FIB created with too small a pool");
@@ -690,8 +685,9 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 	struct tfib f;
 
 	gen_routes(routes, n, v6 ? 16 : 4);
-	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, POOL_SIZE,
-		DEF_NH), "FIB create failed");
+	/* a private pool with no limit: it grows during the operations */
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, 0, DEF_NH),
+		"FIB create failed");
 
 	for (op = 0; op < ops; op++) {
 		struct route *r = &routes[rnd() % n];
@@ -1347,9 +1343,8 @@ test_pool_invalid(void)
 	TEST_ASSERT_EQUAL(rte_fib_pool_get_stats(pool, NULL), -EINVAL,
 		"stats to nowhere");
 	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
-	TEST_ASSERT(st.size > POOL_SIZE - 64 * 1024 && st.size <= POOL_SIZE,
-		"pool of %zu bytes for %u asked", st.size, POOL_SIZE);
-	TEST_ASSERT_EQUAL(st.max_size, st.size, "fixed pool has room to grow");
+	TEST_ASSERT_EQUAL(st.size, 0, "memory taken before any node is needed");
+	TEST_ASSERT_EQUAL(st.max_size, POOL_SIZE, "limit of %zu bytes", st.max_size);
 	TEST_ASSERT_SUCCESS(pool_expect(pool, 0, 0, false), "new pool");
 
 	/* a shared pool has its own size */
@@ -1364,6 +1359,91 @@ test_pool_invalid(void)
 	pool->type = RTE_FIB_POOL_PCTRIE;
 	TEST_ASSERT_SUCCESS(tfib_create_conf(&f, __func__, false, &conf, DEF_NH),
 		"FIB create failed");
+	tfib_free(&f);
+	rte_fib_pool_free(pool);
+	return TEST_SUCCESS;
+}
+
+/*
+ * Without a configuration, a FIB gets a private pool with no limit and the
+ * default root.
+ */
+static int
+test_defaults(void)
+{
+	const struct route r4 = route("0a000101", 32, 1);
+	const struct route r6 = route("20010db8000000000000000000000001", 128, 2);
+	struct tfib f4, f6;
+
+	TEST_ASSERT_SUCCESS(tfib_create_conf(&f4, "pctrie_def4", false, NULL, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create_conf(&f6, "pctrie_def6", true, NULL, DEF_NH),
+		"FIB6 create failed");
+	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f4.dp)->root_bits, 24, "IPv4 root");
+	TEST_ASSERT_EQUAL(((struct pctrie_tbl *)f6.dp)->root_bits, 24, "IPv6 root");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f4, &r4), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, &r6), "add failed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f4, r4.k), 1, "IPv4 lookup");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f6, r6.k), 2, "IPv6 lookup");
+	tfib_free(&f4);
+	tfib_free(&f6);
+	return TEST_SUCCESS;
+}
+
+/*
+ * A pool takes memory chunk by chunk when nodes are needed, and without a
+ * limit an add never runs out of nodes. Deletes keep the memory.
+ */
+static int
+test_pool_grow(void)
+{
+	struct rte_fib_pool_conf pconf = {
+		.type = RTE_FIB_POOL_PCTRIE,
+		.max_size = 0,
+	};
+	struct rte_fib_pool_stats st;
+	struct rte_fib_pool *pool;
+	uint8_t k[KEY_MAX];
+	size_t size = 0;
+	unsigned int i, grew = 0;
+	struct tfib f;
+
+	pool = rte_fib_pool_create(__func__, SOCKET_ID_ANY, &pconf);
+	TEST_ASSERT_NOT_NULL(pool, "pool create failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
+	TEST_ASSERT(st.size == 0 && st.max_size == 0, "new pool of %zu bytes, "
+		"limit %zu", st.size, st.max_size);
+	TEST_ASSERT_SUCCESS(tfib_create_shared(&f, __func__, true, 16, pool),
+		"FIB create failed");
+
+	/* lone /128 in distinct root slots, one skip each */
+	key(k, "20010db8000000000000000000000001");
+	for (i = 0; i < 20000; i++) {
+		k[0] = 0x20 + i / 256;
+		k[1] = i % 256;
+		TEST_ASSERT_SUCCESS(tfib_add(&f, k, 128, 1), "add %u refused", i);
+		TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
+		TEST_ASSERT(st.size >= size && st.size % PCTRIE_CHUNK_SIZE == 0,
+			"pool of %zu bytes after %zu", st.size, size);
+		grew += st.size > size;
+		size = st.size;
+	}
+	TEST_ASSERT_EQUAL(st.used, 20000 * sizeof(struct pctrie_skip),
+		"%zu bytes used", st.used);
+	TEST_ASSERT(grew > 10, "the pool grew %u times only", grew);
+	/* the deletes of these skips need no skip: at most one chunk per kind spare */
+	TEST_ASSERT(st.size <= 2 * st.used + 2 * PCTRIE_CHUNK_SIZE,
+		"pool of %zu bytes for %zu used", st.size, st.used);
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
+
+	for (i = 0; i < 20000; i++) {
+		k[0] = 0x20 + i / 256;
+		k[1] = i % 256;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 128), "delete failed");
+	}
+	TEST_ASSERT_SUCCESS(rte_fib_pool_get_stats(pool, &st), "stats failed");
+	TEST_ASSERT(st.used == 0 && st.size == size, "%zu bytes used, pool of %zu",
+		st.used, st.size);
 	tfib_free(&f);
 	rte_fib_pool_free(pool);
 	return TEST_SUCCESS;
@@ -1837,7 +1917,9 @@ static struct unit_test_suite fib_pctrie_tests = {
 		TEST_CASE(test_rcu_sync),
 		TEST_CASE(test_rcu_pool_exhausted),
 		TEST_CASE(test_rcu_reader),
+		TEST_CASE(test_defaults),
 		TEST_CASE(test_pool_invalid),
+		TEST_CASE(test_pool_grow),
 		TEST_CASE(test_shared_pool),
 		TEST_CASE(test_shared_pool_full),
 		TEST_CASE(test_shared_pool_rcu),

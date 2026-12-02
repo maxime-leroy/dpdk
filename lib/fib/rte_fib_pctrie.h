@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-/** Smallest memory of a pool of path-compressed trie nodes. */
+/** Smallest limit of the memory of a pool of path-compressed trie nodes. */
 #define RTE_FIB_PCTRIE_MIN_SIZE (128 * 1024)
 
 struct rte_fib_pool;
@@ -39,12 +39,14 @@ struct rte_fib_pool;
  * @b EXPERIMENTAL: this structure may change without prior notice.
  *
  * Configuration of a FIB of type RTE_FIB_PCTRIE or RTE_FIB6_PCTRIE.
+ * A NULL configuration gives the defaults: a private pool with no limit
+ * and the default root size.
  */
 struct rte_fib_pctrie_conf {
 	/**
-	 * Memory of the private pool of the FIB in bytes, taken when the FIB
-	 * is created, at least RTE_FIB_PCTRIE_MIN_SIZE. Must be 0 with a
-	 * shared pool. The root array is not part of it.
+	 * Most memory of the private pool of the FIB in bytes, at least
+	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for no limit. Must be 0 with a shared
+	 * pool. The root array is not part of it.
 	 */
 	size_t max_size;
 	/** No flag is defined yet: must be 0. */

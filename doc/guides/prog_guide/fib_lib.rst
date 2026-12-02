@@ -157,11 +157,12 @@ A host route below a covering route costs one skip
 instead of a chain of 256-entry groups.
 
 The configuration is given by ``pctrie.conf`` in ``rte_fib_conf``
-or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
+or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``,
+or NULL for the defaults:
 
 ``max_size``
-   The memory of the nodes in bytes, taken when the FIB is created,
-   for a pool private to the FIB. It must be 0 with a shared pool.
+   The most memory of the nodes in bytes, for a pool private to the FIB,
+   or 0 for no limit. It must be 0 with a shared pool.
 
 ``flags``
    No flag is defined yet: it must be 0.
@@ -175,6 +176,7 @@ or ``rte_fib6_conf``, a pointer to ``struct rte_fib_pctrie_conf``:
    A pool of type ``RTE_FIB_POOL_PCTRIE`` shared with other FIBs,
    or NULL for a private pool.
 
+A pool takes memory by chunks when nodes are needed, up to its limit if any.
 A pool of type ``RTE_FIB_POOL_PCTRIE`` created by ``rte_fib_pool_create()``
 can be shared by any number of IPv4 and IPv6 FIBs.
 It lives until it is released by ``rte_fib_pool_free()``

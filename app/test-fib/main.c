@@ -49,8 +49,6 @@
 #define FIB_V6_TRIE_TYPE	(1 << 4)
 #define FIB_PCTRIE_TYPE		(1 << 5)
 #define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE|FIB_PCTRIE_TYPE)
-/* default memory of the pctrie nodes per route */
-#define PCTRIE_BYTES_PER_ROUTE	4096
 #define SHUFFLE_FLAG		(1 << 7)
 #define DRY_RUN_FLAG		(1 << 8)
 
@@ -166,13 +164,8 @@ get_fib_type(void)
 static void
 get_pctrie_conf(struct rte_fib_pctrie_conf *pctrie_conf)
 {
-	size_t max_size = (size_t)config.pctrie_mb << 20;
-
-	if (max_size == 0)
-		max_size = RTE_MAX((size_t)RTE_FIB_PCTRIE_MIN_SIZE,
-			(size_t)config.nb_routes * PCTRIE_BYTES_PER_ROUTE);
 	*pctrie_conf = (struct rte_fib_pctrie_conf){
-		.max_size = max_size,
+		.max_size = (size_t)config.pctrie_mb << 20,
 		.root_bits = config.root_bits,
 	};
 }
@@ -652,8 +645,8 @@ print_usage(void)
 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
 		"[-k <root bits for pctrie FIBs: 8/16/24 "
 		"(default 24)>]\n"
-		"[-p <memory of the pctrie nodes in MB "
-		"(default 4 KB per route)>]\n"
+		"[-p <most memory of the pctrie nodes in MB "
+		"(default no limit)>]\n"
 		"[-w <path to the file to dump routing table>]\n"
 		"[-u <path to the file to dump ip's for lookup>]\n"
 		"[-v <type of lookup function:"

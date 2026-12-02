@@ -24,8 +24,6 @@
 #include "fib_log.h"
 #include "pctrie.h"
 
-#define CHUNK_SIZE	(64 * 1024)
-
 static const uint32_t node_size[PCTRIE_KINDS] = {
 	[PCTRIE_K_GROUP] = sizeof(struct pctrie_group),
 	[PCTRIE_K_SKIP] = sizeof(struct pctrie_skip),
@@ -109,25 +107,40 @@ pool_take(struct rte_fib_pool *p, unsigned int k)
 	return l;
 }
 
-/* Cut the next unused chunk into free nodes of kind k. */
+/* Take a chunk from the system and cut it into free nodes of kind k. */
 static bool
 pool_carve(struct rte_fib_pool *p, unsigned int k)
 {
 	uint8_t *mem;
 	uint32_t off;
 
-	if (p->used_chunks == p->nb_chunks)
+	if (p->max_size != 0 &&
+			(size_t)(p->nb_chunks + 1) * PCTRIE_CHUNK_SIZE > p->max_size)
 		return false;
-	mem = p->mem + (size_t)p->used_chunks * CHUNK_SIZE;
-	p->chunks[p->used_chunks].kind = k;
-	for (off = 0; off + node_size[k] <= CHUNK_SIZE; off += node_size[k]) {
+	if (p->nb_chunks == p->chunks_cap) {
+		uint32_t cap = RTE_MAX(16u, 2 * p->chunks_cap);
+		struct pctrie_chunk *chunks = rte_realloc_socket(p->chunks,
+			cap * sizeof(*chunks), 0, p->socket_id);
+
+		if (chunks == NULL)
+			return false;
+		p->chunks = chunks;
+		p->chunks_cap = cap;
+	}
+	mem = rte_malloc_socket(NULL, PCTRIE_CHUNK_SIZE, RTE_CACHE_LINE_SIZE,
+				p->socket_id);
+	if (mem == NULL)
+		return false;
+	p->chunks[p->nb_chunks].mem = mem;
+	p->chunks[p->nb_chunks].kind = k;
+	for (off = 0; off + node_size[k] <= PCTRIE_CHUNK_SIZE; off += node_size[k]) {
 		struct pctrie_node *n = (struct pctrie_node *)(mem + off);
 
-		n->chunk = p->used_chunks;
+		n->chunk = p->nb_chunks;
 		pool_put(p, n);
 		p->kind[k].total++;
 	}
-	p->used_chunks++;
+	p->nb_chunks++;
 	return true;
 }
 
@@ -736,7 +749,7 @@ check_chunk(const struct check_ctx *ctx, const void *node, unsigned int k)
 	const struct rte_fib_pool *p = ctx->t->pool;
 	const struct pctrie_node *n = node;
 
-	return n->chunk < p->used_chunks && p->chunks[n->chunk].kind == k;
+	return n->chunk < p->nb_chunks && p->chunks[n->chunk].kind == k;
 }
 
 static void
@@ -882,9 +895,9 @@ pctrie_pool_create(const char *name, int socket_id, size_t max_size)
 		offsetof(struct pctrie_node, chunk));
 	RTE_BUILD_BUG_ON(offsetof(struct pctrie_skip, chunk) !=
 		offsetof(struct pctrie_node, chunk));
-	RTE_BUILD_BUG_ON(RTE_FIB_PCTRIE_MIN_SIZE < 2 * CHUNK_SIZE);
+	RTE_BUILD_BUG_ON(RTE_FIB_PCTRIE_MIN_SIZE < 2 * PCTRIE_CHUNK_SIZE);
 
-	if (max_size < RTE_FIB_PCTRIE_MIN_SIZE) {
+	if (max_size != 0 && max_size < RTE_FIB_PCTRIE_MIN_SIZE) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -893,19 +906,9 @@ pctrie_pool_create(const char *name, int socket_id, size_t max_size)
 		rte_errno = ENOMEM;
 		return NULL;
 	}
-	p->nb_chunks = max_size / CHUNK_SIZE;
-	p->size = (size_t)p->nb_chunks * CHUNK_SIZE;
-	p->mem = rte_malloc_socket(name, p->size, RTE_CACHE_LINE_SIZE, socket_id);
-	p->chunks = rte_malloc_socket(name, p->nb_chunks * sizeof(*p->chunks),
-				      0, socket_id);
-	if (p->mem == NULL || p->chunks == NULL) {
-		rte_free(p->chunks);
-		rte_free(p->mem);
-		rte_free(p);
-		rte_errno = ENOMEM;
-		return NULL;
-	}
 	p->type = RTE_FIB_POOL_PCTRIE;
+	p->socket_id = socket_id;
+	p->max_size = max_size;
 	p->refcnt = 1;
 	TAILQ_INIT(&p->tables);
 	rte_rcu_qsbr_list_init(&p->wait, NULL, wait_done, p);
@@ -917,8 +920,9 @@ pctrie_pool_release(struct rte_fib_pool *p)
 {
 	if (--p->refcnt != 0)
 		return;
+	while (p->nb_chunks > 0)
+		rte_free(p->chunks[--p->nb_chunks].mem);
 	rte_free(p->chunks);
-	rte_free(p->mem);
 	rte_free(p);
 }
 
@@ -933,8 +937,8 @@ pctrie_pool_get_stats(struct rte_fib_pool *p, struct rte_fib_pool_stats *stats)
 		stats->used += p->kind[k].used * node_size[k];
 		stats->waiting += p->kind[k].waiting * node_size[k];
 	}
-	stats->size = p->size;
-	stats->max_size = p->size;
+	stats->size = (size_t)p->nb_chunks * PCTRIE_CHUNK_SIZE;
+	stats->max_size = p->max_size;
 }
 
 /*
@@ -946,19 +950,21 @@ pctrie_create(const char *name, int socket_id,
 	      const struct rte_fib_pctrie_conf *conf, uint8_t key_len,
 	      uint64_t def_nh)
 {
+	static const struct rte_fib_pctrie_conf defaults;
 	uint8_t root_bits = PCTRIE_DEFAULT_ROOT_BITS;
 	struct rte_fib_pool *pool;
 	struct pctrie_tbl *t;
 	uint32_t i;
 
-	if (conf != NULL && conf->root_bits != 0)
+	if (conf == NULL)
+		conf = &defaults;
+	if (conf->root_bits != 0)
 		root_bits = conf->root_bits;
 	/* a shared pool has its own size */
-	if (conf == NULL || conf->flags != 0 ||
-			(conf->pool != NULL && (conf->max_size != 0 ||
+	if ((conf->pool != NULL && (conf->max_size != 0 ||
 			conf->pool->type != RTE_FIB_POOL_PCTRIE)) ||
 			(root_bits != 8 && root_bits != 16 && root_bits != 24) ||
-			def_nh > PCTRIE_MAX_NH) {
+			conf->flags != 0 || def_nh > PCTRIE_MAX_NH) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
