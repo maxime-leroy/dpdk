@@ -26,6 +26,7 @@ extern "C" {
 
 struct rte_fib;
 struct rte_rib;
+struct rte_fib_pctrie_conf;
 
 /* Maximum length of a FIB name. */
 #define RTE_FIB_NAMESIZE	64
@@ -49,7 +50,13 @@ enum rte_fib_qsbr_mode {
 /** Type of FIB struct */
 enum rte_fib_type {
 	RTE_FIB_DUMMY,		/**< RIB tree based FIB */
-	RTE_FIB_DIR24_8		/**< DIR24_8 based FIB */
+	RTE_FIB_DIR24_8,	/**< DIR24_8 based FIB */
+	/**
+	 * Path-compressed trie based FIB.
+	 * @warning
+	 * @b EXPERIMENTAL: this type may change without prior notice.
+	 */
+	RTE_FIB_PCTRIE
 };
 
 /** Modify FIB function */
@@ -108,6 +115,10 @@ struct rte_fib_conf {
 			enum rte_fib_dir24_8_nh_sz nh_sz;
 			uint32_t	num_tbl8;
 		} dir24_8;
+		struct {
+			/** Configuration, see rte_fib_pctrie.h */
+			const struct rte_fib_pctrie_conf *conf;
+		} pctrie;
 	};
 	unsigned int flags; /**< Optional feature flags from RTE_FIB_F_* */
 };

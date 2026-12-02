@@ -93,6 +93,7 @@ source_file_deps = {
     'test_fib.c': ['net', 'fib'],
     'test_fib6.c': ['rib', 'fib'],
     'test_fib6_perf.c': ['fib'],
+    'test_fib_pctrie.c': ['rcu', 'fib'],
     'test_fib_perf.c': ['net', 'fib'],
     'test_flow_classify.c': ['net', 'acl', 'table', 'ethdev', 'flow_classify'],
     'test_func_reentrancy.c': ['hash', 'lpm'],

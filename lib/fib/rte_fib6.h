@@ -29,6 +29,7 @@ extern "C" {
 
 struct rte_fib6;
 struct rte_rib6;
+struct rte_fib_pctrie_conf;
 
 /** @internal Default RCU defer queue entries to reclaim in one go. */
 #define RTE_FIB6_RCU_DQ_RECLAIM_MAX     16
@@ -46,7 +47,13 @@ enum rte_fib6_qsbr_mode {
 /** Type of FIB struct */
 enum rte_fib6_type {
 	RTE_FIB6_DUMMY,		/**< RIB6 tree based FIB */
-	RTE_FIB6_TRIE		/**< TRIE based fib  */
+	RTE_FIB6_TRIE,		/**< TRIE based fib  */
+	/**
+	 * Path-compressed trie based FIB.
+	 * @warning
+	 * @b EXPERIMENTAL: this type may change without prior notice.
+	 */
+	RTE_FIB6_PCTRIE
 };
 
 /** Modify FIB function */
@@ -91,6 +98,10 @@ struct rte_fib6_conf {
 			enum rte_fib_trie_nh_sz nh_sz;
 			uint32_t	num_tbl8;
 		} trie;
+		struct {
+			/** Configuration, see rte_fib_pctrie.h */
+			const struct rte_fib_pctrie_conf *conf;
+		} pctrie;
 	};
 };
 

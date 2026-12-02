@@ -1,0 +1,1325 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright(c) 2026 Maxime Leroy, Free SAS
+ */
+
+#define ALLOW_INTERNAL_API
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <rte_byteorder.h>
+#include <rte_errno.h>
+#include <rte_fib.h>
+#include <rte_fib6.h>
+#include <rte_fib_pctrie.h>
+#include <rte_ip.h>
+#include <rte_ip6.h>
+#include <rte_launch.h>
+#include <rte_lcore.h>
+#include <rte_malloc.h>
+#include <rte_rcu_qsbr.h>
+#include <rte_stdatomic.h>
+
+#include "pctrie.h"
+#include "test.h"
+
+#define KEY_MAX		RTE_IPV6_ADDR_SIZE
+#define DEF_NH		7
+#define MAX_ROUTES	512
+#define POOL_SIZE	(64 * 1024 * 1024)
+
+/* A FIB of either family behind one set of helpers. */
+struct tfib {
+	bool v6;
+	unsigned int key_len;
+	void *fib;
+	void *dp;
+};
+
+struct route {
+	uint8_t k[KEY_MAX];
+	uint8_t len;
+	bool in;
+	uint64_t nh;
+};
+
+static uint64_t rng;
+
+static uint64_t
+rnd(void)
+{
+	rng ^= rng << 13;
+	rng ^= rng >> 7;
+	rng ^= rng << 17;
+	return rng;
+}
+
+/* Address bytes from hexadecimal digits, the rest is zero. */
+static void
+key(uint8_t *k, const char *hex)
+{
+	unsigned int i, v;
+
+	memset(k, 0, KEY_MAX);
+	for (i = 0; i < KEY_MAX && hex[2 * i] != '\0'; i++) {
+		if (sscanf(hex + 2 * i, "%2x", &v) != 1)
+			break;
+		k[i] = v;
+	}
+}
+
+static struct route
+route(const char *hex, uint8_t len, uint64_t nh)
+{
+	struct route r = { .len = len, .nh = nh };
+
+	key(r.k, hex);
+	return r;
+}
+
+static uint32_t
+to_ip4(const uint8_t *k)
+{
+	uint32_t be;
+
+	memcpy(&be, k, sizeof(be));
+	return rte_be_to_cpu_32(be);
+}
+
+static int
+tfib_create(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
+	    size_t max_size, uint64_t def_nh)
+{
+	struct rte_fib_pctrie_conf pconf = {
+		.max_size = max_size,
+		.root_bits = root_bits,
+	};
+
+	f->v6 = v6;
+	f->key_len = v6 ? 16 : 4;
+	if (!v6) {
+		struct rte_fib_conf conf = {
+			.type = RTE_FIB_PCTRIE,
+			.default_nh = def_nh,
+			.max_routes = 1 << 16,
+			.pctrie.conf = &pconf,
+		};
+
+		f->fib = rte_fib_create(name, SOCKET_ID_ANY, &conf);
+		f->dp = rte_fib_get_dp(f->fib);
+	} else {
+		struct rte_fib6_conf conf = {
+			.type = RTE_FIB6_PCTRIE,
+			.default_nh = def_nh,
+			.max_routes = 1 << 16,
+			.pctrie.conf = &pconf,
+		};
+
+		f->fib = rte_fib6_create(name, SOCKET_ID_ANY, &conf);
+		f->dp = rte_fib6_get_dp(f->fib);
+	}
+	return f->fib != NULL ? 0 : -rte_errno;
+}
+
+static void
+tfib_free(struct tfib *f)
+{
+	if (!f->v6)
+		rte_fib_free(f->fib);
+	else
+		rte_fib6_free(f->fib);
+}
+
+static int
+tfib_add(struct tfib *f, const uint8_t *k, uint8_t len, uint64_t nh)
+{
+	struct rte_ipv6_addr a;
+
+	if (!f->v6)
+		return rte_fib_add(f->fib, to_ip4(k), len, nh);
+	memcpy(a.a, k, sizeof(a.a));
+	return rte_fib6_add(f->fib, &a, len, nh);
+}
+
+static int
+tfib_del(struct tfib *f, const uint8_t *k, uint8_t len)
+{
+	struct rte_ipv6_addr a;
+
+	if (!f->v6)
+		return rte_fib_delete(f->fib, to_ip4(k), len);
+	memcpy(a.a, k, sizeof(a.a));
+	return rte_fib6_delete(f->fib, &a, len);
+}
+
+static uint64_t
+tfib_lookup(struct tfib *f, const uint8_t *k)
+{
+	struct rte_ipv6_addr a;
+	uint64_t nh = UINT64_MAX;
+	uint32_t ip;
+
+	if (!f->v6) {
+		ip = to_ip4(k);
+		rte_fib_lookup_bulk(f->fib, &ip, &nh, 1);
+	} else {
+		memcpy(a.a, k, sizeof(a.a));
+		rte_fib6_lookup_bulk(f->fib, &a, &nh, 1);
+	}
+	return nh;
+}
+
+static int
+tfib_add_route(struct tfib *f, const struct route *r)
+{
+	return tfib_add(f, r->k, r->len, r->nh);
+}
+
+static int
+tfib_del_route(struct tfib *f, const struct route *r)
+{
+	return tfib_del(f, r->k, r->len);
+}
+
+/* The table has its canonical shape and holds that many nodes. */
+static int
+tfib_expect(struct tfib *f, uint64_t groups, uint64_t skips)
+{
+	struct pctrie_check c;
+
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f->dp, &c), "table check failed");
+	TEST_ASSERT_EQUAL(c.groups, groups, "%" PRIu64 " groups, expected %" PRIu64,
+		c.groups, groups);
+	TEST_ASSERT_EQUAL(c.skips, skips, "%" PRIu64 " skips, expected %" PRIu64,
+		c.skips, skips);
+	return TEST_SUCCESS;
+}
+
+/* The table has its canonical shape: return its digest. */
+static int
+tfib_digest(struct tfib *f, uint64_t *digest)
+{
+	struct pctrie_check c;
+
+	*digest = 0;
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f->dp, &c), "table check failed");
+	*digest = c.digest;
+	return TEST_SUCCESS;
+}
+
+static bool
+covers(const struct route *r, const uint8_t *a)
+{
+	unsigned int full = r->len / 8, rem = r->len % 8;
+
+	if (memcmp(r->k, a, full) != 0)
+		return false;
+	return rem == 0 || ((a[full] ^ r->k[full]) & (0xff << (8 - rem) & 0xff)) == 0;
+}
+
+/* Next hop of the longest route of the set that covers a. */
+static uint64_t
+longest(const struct route *routes, unsigned int n, const uint8_t *a,
+	uint64_t def_nh)
+{
+	uint64_t nh = def_nh;
+	int len = -1;
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		const struct route *r = &routes[i];
+
+		if (r->in && r->len > len && covers(r, a)) {
+			len = r->len;
+			nh = r->nh;
+		}
+	}
+	return nh;
+}
+
+/* First and last address of a prefix. */
+static void
+prefix_range(const struct route *r, unsigned int key_len, uint8_t *first,
+	     uint8_t *last)
+{
+	unsigned int bit;
+
+	memset(first, 0, KEY_MAX);
+	memset(last, 0, KEY_MAX);
+	memcpy(first, r->k, key_len);
+	memcpy(last, r->k, key_len);
+	for (bit = r->len; bit < 8 * key_len; bit++) {
+		first[bit / 8] &= ~(0x80 >> (bit % 8));
+		last[bit / 8] |= 0x80 >> (bit % 8);
+	}
+}
+
+/* Add delta (1 or -1) to an address; false when it wraps around. */
+static bool
+key_step(uint8_t *k, unsigned int key_len, int delta)
+{
+	int i;
+
+	for (i = key_len - 1; i >= 0; i--) {
+		k[i] += delta;
+		if (k[i] != (delta > 0 ? 0x00 : 0xff))
+			return true;
+	}
+	return false;
+}
+
+static int
+test_invalid(void)
+{
+	struct rte_fib_pctrie_conf pconf = { .max_size = POOL_SIZE };
+	struct rte_fib_conf conf = {
+		.type = RTE_FIB_PCTRIE,
+		.max_routes = 16,
+		.pctrie.conf = &pconf,
+	};
+	struct rte_fib_rcu_config rcu = { .v = NULL };
+	uint8_t k[KEY_MAX] = {10};
+	struct tfib f;
+
+	conf.pctrie.conf = NULL;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created without a configuration");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf.pctrie.conf = &pconf;
+	pconf.max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created with too small a pool");
+	pconf.max_size = POOL_SIZE;
+	pconf.flags = 1;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created with an unknown flag");
+	pconf.flags = 0;
+	pconf.root_bits = 12;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created with a root of 12 bits");
+	pconf.root_bits = 32;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created with a root of 32 bits");
+	pconf.root_bits = 0;
+	conf.default_nh = PCTRIE_MAX_NH + 1;
+	TEST_ASSERT_NULL(rte_fib_create(__func__, SOCKET_ID_ANY, &conf),
+		"FIB created with too large a default next hop");
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 0, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_EQUAL(tfib_add(&f, k, 8, PCTRIE_MAX_NH + 1), -EINVAL,
+		"next hop too large accepted");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), DEF_NH, "refused route is visible");
+	TEST_ASSERT_SUCCESS(tfib_add(&f, k, 8, PCTRIE_MAX_NH),
+		"largest next hop refused");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), PCTRIE_MAX_NH, "largest next hop");
+	TEST_ASSERT_SUCCESS(tfib_add(&f, k, 8, PCTRIE_MAX_NH),
+		"same route and next hop refused");
+	TEST_ASSERT_EQUAL(tfib_del(&f, k, 9), -ENOENT, "absent route deleted");
+	TEST_ASSERT_EQUAL(tfib_del(&f, k, 32), -ENOENT, "absent route deleted");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), PCTRIE_MAX_NH, "route lost");
+
+	TEST_ASSERT_EQUAL(rte_fib_select_lookup(f.fib,
+		RTE_FIB_LOOKUP_DIR24_8_SCALAR_MACRO), -EINVAL,
+		"DIR24_8 lookup selected");
+	TEST_ASSERT_SUCCESS(rte_fib_select_lookup(f.fib, RTE_FIB_LOOKUP_DEFAULT),
+		"default lookup refused");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EINVAL,
+		"RCU added without a QS variable");
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+/*
+ * One route alone, of every length around the root bits and the ends of the
+ * address: its node count, the addresses at both ends of its range and the
+ * ones right outside, then an empty table after the delete.
+ */
+static int
+single_route(bool v6, uint8_t root_bits)
+{
+	unsigned int key_bits = v6 ? 128 : 32;
+	const unsigned int lens[] = { 0, 1, root_bits - 1, root_bits, root_bits + 1,
+		root_bits + 7, root_bits + 8, root_bits + 9, key_bits - 9,
+		key_bits - 8, key_bits - 1, key_bits };
+	uint8_t first[KEY_MAX], last[KEY_MAX], out[KEY_MAX];
+	struct route r;
+	struct tfib f;
+	unsigned int i;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+	for (i = 0; i < RTE_DIM(lens); i++) {
+		unsigned int len = lens[i];
+		bool below_root = len > root_bits;
+
+		if (len > key_bits)
+			continue;
+
+		r = route("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", len, 1);
+		prefix_range(&r, f.key_len, first, last);
+		memcpy(r.k, first, KEY_MAX);
+
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r), "add /%u failed", len);
+		TEST_ASSERT_SUCCESS(tfib_expect(&f, below_root && len % 8 != 0,
+			below_root && len / 8 > root_bits / 8), "nodes of a /%u", len);
+		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), 1, "first address of /%u", len);
+		TEST_ASSERT_EQUAL(tfib_lookup(&f, last), 1, "last address of /%u", len);
+		memcpy(out, first, KEY_MAX);
+		if (key_step(out, f.key_len, -1))
+			TEST_ASSERT_EQUAL(tfib_lookup(&f, out), DEF_NH,
+				"address before /%u", len);
+		memcpy(out, last, KEY_MAX);
+		if (key_step(out, f.key_len, 1))
+			TEST_ASSERT_EQUAL(tfib_lookup(&f, out), DEF_NH,
+				"address after /%u", len);
+
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r), "delete /%u failed", len);
+		TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty after /%u", len);
+		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), DEF_NH,
+			"/%u still there", len);
+	}
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+static int
+test_single_route(void)
+{
+	static const uint8_t roots[] = { 8, 16 };
+	unsigned int i;
+
+	for (i = 0; i < RTE_DIM(roots); i++) {
+		TEST_ASSERT_SUCCESS(single_route(false, roots[i]),
+			"IPv4, root of %u bits", roots[i]);
+		TEST_ASSERT_SUCCESS(single_route(true, roots[i]),
+			"IPv6, root of %u bits", roots[i]);
+	}
+	return TEST_SUCCESS;
+}
+
+static int
+test_single_route_root24(void)
+{
+	TEST_ASSERT_SUCCESS(single_route(false, 24), "IPv4, root of 24 bits");
+	TEST_ASSERT_SUCCESS(single_route(true, 24), "IPv6, root of 24 bits");
+	return TEST_SUCCESS;
+}
+
+/*
+ * Two routes added to a table: the node counts when both are in, and the same
+ * shape whatever the order they were added in or the one deleted first. The
+ * table is back to what it was at the end.
+ */
+static int
+route_pair(struct tfib *f, const struct route *a, const struct route *b,
+	   uint64_t groups, uint64_t skips)
+{
+	uint64_t start, only_a, only_b, both, d;
+	uint8_t first[KEY_MAX], last[KEY_MAX];
+
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &start), "table before");
+	TEST_ASSERT_SUCCESS(tfib_add_route(f, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &only_a), "a alone");
+	TEST_ASSERT_SUCCESS(tfib_del_route(f, a), "delete a");
+	TEST_ASSERT_SUCCESS(tfib_add_route(f, b), "add b");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &only_b), "b alone");
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(f, a), "add a after b");
+	TEST_ASSERT_SUCCESS(tfib_expect(f, groups, skips), "a and b");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &both), "a and b");
+	/* the longest of the two wins on its range, at both ends */
+	prefix_range(a->len > b->len ? a : b, f->key_len, first, last);
+	TEST_ASSERT_EQUAL(tfib_lookup(f, first), a->len > b->len ? a->nh : b->nh,
+		"first address of the longest route");
+	TEST_ASSERT_EQUAL(tfib_lookup(f, last), a->len > b->len ? a->nh : b->nh,
+		"last address of the longest route");
+
+	TEST_ASSERT_SUCCESS(tfib_del_route(f, a), "delete a");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &d), "b left");
+	TEST_ASSERT_EQUAL(d, only_b, "shape of b alone after deleting a");
+	TEST_ASSERT_SUCCESS(tfib_del_route(f, b), "delete b");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &d), "table after");
+	TEST_ASSERT_EQUAL(d, start, "table not back to what it was");
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(f, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_add_route(f, b), "add b after a");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &d), "a and b");
+	TEST_ASSERT_EQUAL(d, both, "shape depends on the order of the adds");
+	TEST_ASSERT_SUCCESS(tfib_del_route(f, b), "delete b");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &d), "a left");
+	TEST_ASSERT_EQUAL(d, only_a, "shape of a alone after deleting b");
+	TEST_ASSERT_SUCCESS(tfib_del_route(f, a), "delete a");
+	TEST_ASSERT_SUCCESS(tfib_digest(f, &d), "table after");
+	TEST_ASSERT_EQUAL(d, start, "table not back to what it was");
+	return TEST_SUCCESS;
+}
+
+/*
+ * Every way a second route changes the skip of a first one. With a root of
+ * 16 bits, 2001:db8:1111:2222:3333::/80 alone is one skip over 8 bytes.
+ */
+static int
+test_skip_split(void)
+{
+	const struct route base = route("20010db8111122223333", 80, 1);
+	const struct {
+		struct route r;
+		uint64_t groups, skips;
+		const char *what;
+	} cases[] = {
+		{ route("20010db81111", 48, 2), 0, 2,
+			"ends between two skipped bytes" },
+		{ route("20010db81110", 44, 2), 1, 2,
+			"ends inside a skipped byte and covers the skip" },
+		{ route("20010db811f0", 44, 2), 1, 2,
+			"ends inside a skipped byte, beside the skip" },
+		{ route("20010db8111122223330", 76, 2), 1, 1,
+			"ends inside the last skipped byte and covers the skip" },
+		{ route("20010db81111222233f0", 76, 2), 1, 1,
+			"ends inside the last skipped byte, beside the skip" },
+		{ route("20010c", 22, 2), 1, 1,
+			"ends inside the first skipped byte and covers the skip" },
+		{ route("2001f0", 22, 2), 1, 1,
+			"ends inside the first skipped byte, beside the skip" },
+		{ route("20010db811112299", 64, 2), 1, 2,
+			"differs in a skipped byte and ends right after it" },
+		{ route("20010db811112299000000000001", 112, 2), 1, 3,
+			"differs in a skipped byte and goes further" },
+		{ route("2001ff", 24, 2), 1, 1,
+			"differs in the first skipped byte" },
+		{ route("20010db8111122223344", 80, 2), 1, 1,
+			"differs in the last skipped byte" },
+		{ route("20010db8111122223333aaaa", 96, 2), 0, 2,
+			"goes further than the skip" },
+		{ route("20010db8111122223333aaa0", 92, 2), 1, 2,
+			"goes further than the skip and ends inside a byte" },
+		{ route("2001", 16, 2), 0, 1,
+			"ends on the root slot of the skip" },
+	};
+	struct tfib f;
+	unsigned int i;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &base), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "one skip");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &base), "delete failed");
+	for (i = 0; i < RTE_DIM(cases); i++)
+		TEST_ASSERT_SUCCESS(route_pair(&f, &base, &cases[i].r,
+			cases[i].groups, cases[i].skips),
+			"second route %s", cases[i].what);
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+/*
+ * Routes that differ in the first bit of a byte share one group, the case a
+ * per-route count of nodes gets wrong when it only looks at the parent.
+ */
+static int
+siblings(uint8_t root_bits)
+{
+	/* right below a root of 24 bits, the group needs no skip above it */
+	const uint64_t skips = root_bits == 24 ? 0 : 1;
+	const struct route l48 = route("20010db8aa00", 48, 1);
+	const struct route r48 = route("20010db8aa80", 48, 2);
+	const struct route p40 = route("20010db8aa", 40, 3);
+	const struct route l32 = route("20010d00", 32, 1);
+	const struct route r32 = route("20010d80", 32, 2);
+	const struct route l4 = route("0a000100", 32, 1);
+	const struct route r4 = route("0a000180", 32, 2);
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, root_bits, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1), "two /48 under a /40");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l32, &r32, 1, skips), "two /32 under a /24");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &p40), "add failed");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1),
+		"two /48 under a /40 route");
+	tfib_free(&f);
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, root_bits, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l4, &r4, 1, skips), "two IPv4 /32 in a /24");
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+static int
+test_siblings(void)
+{
+	return siblings(16);
+}
+
+static int
+test_siblings_root24(void)
+{
+	return siblings(24);
+}
+
+/* A dense set of prefixes: few byte values, half of the lengths on a byte. */
+static unsigned int
+gen_routes(struct route *routes, unsigned int n, unsigned int key_len)
+{
+	static const uint8_t alphabet[] = { 0, 1, 2, 128, 255 };
+	unsigned int i, j, b;
+
+	memset(routes, 0, n * sizeof(*routes));
+	for (i = 0; i < n; i++) {
+		struct route *r = &routes[i];
+
+		r->len = rnd() % 100 < 45 ? 8 * (1 + rnd() % key_len) :
+			rnd() % (8 * key_len + 1);
+		r->nh = 1 + rnd() % 3;
+		for (b = 0; b < key_len; b++)
+			r->k[b] = alphabet[rnd() % RTE_DIM(alphabet)];
+		for (b = r->len; b < 8 * key_len; b++)
+			r->k[b / 8] &= ~(0x80 >> (b % 8));
+		for (j = 0; j < i; j++) {
+			if (routes[j].len == r->len &&
+					memcmp(routes[j].k, r->k, KEY_MAX) == 0) {
+				/* same prefix twice: draw this one again */
+				i--;
+				break;
+			}
+		}
+	}
+	return n;
+}
+
+/*
+ * The same routes give the same table, whatever the order of the adds and
+ * the deletes and next hop changes that happened on the way.
+ */
+static int
+order_independence(bool v6, uint8_t root_bits, unsigned int n)
+{
+	static struct route routes[MAX_ROUTES];
+	uint64_t ref, d;
+	struct tfib a, b;
+	unsigned int i, j;
+
+	gen_routes(routes, n, v6 ? 16 : 4);
+	TEST_ASSERT_SUCCESS(tfib_create(&a, "pctrie_order_a", v6, root_bits,
+		POOL_SIZE, DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create(&b, "pctrie_order_b", v6, root_bits,
+		POOL_SIZE, DEF_NH), "FIB create failed");
+
+	for (i = 0; i < n; i++)
+		TEST_ASSERT_SUCCESS(tfib_add_route(&a, &routes[i]), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_digest(&a, &ref), "reference table");
+
+	/* b: random order, with another next hop first, some deleted on the way */
+	for (i = 0; i < 4 * n; i++) {
+		struct route *r = &routes[rnd() % n];
+
+		if (!r->in) {
+			TEST_ASSERT_SUCCESS(tfib_add(&b, r->k, r->len, r->nh + 10),
+				"add failed");
+			r->in = true;
+		} else if (rnd() % 2 == 0) {
+			TEST_ASSERT_SUCCESS(tfib_del_route(&b, r), "delete failed");
+			r->in = false;
+		}
+	}
+	for (i = n; i > 0; i--) {
+		j = (i - 1 + n / 2) % n;
+		TEST_ASSERT_SUCCESS(tfib_add_route(&b, &routes[j]), "add failed");
+	}
+	TEST_ASSERT_SUCCESS(tfib_digest(&b, &d), "second table");
+	TEST_ASSERT_EQUAL(d, ref, "same routes, different tables");
+
+	tfib_free(&a);
+	tfib_free(&b);
+	return TEST_SUCCESS;
+}
+
+static int
+test_order_independence(void)
+{
+	rng = 88172645463325252ULL;
+	TEST_ASSERT_SUCCESS(order_independence(false, 8, 300), "IPv4, root 8");
+	TEST_ASSERT_SUCCESS(order_independence(false, 16, 300), "IPv4, root 16");
+	TEST_ASSERT_SUCCESS(order_independence(true, 8, 300), "IPv6, root 8");
+	TEST_ASSERT_SUCCESS(order_independence(true, 16, 300), "IPv6, root 16");
+	return TEST_SUCCESS;
+}
+
+/*
+ * Random adds, deletes and next hop changes. Every lookup returns the longest
+ * match found by brute force, the table keeps its canonical shape, and no
+ * node is left once every route is deleted.
+ */
+static int
+random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
+	   unsigned int check_every)
+{
+	static const uint8_t alphabet[] = { 0, 1, 2, 128, 255 };
+	static struct route routes[MAX_ROUTES];
+	uint8_t a[KEY_MAX];
+	unsigned int i, op, probe, b;
+	struct tfib f;
+
+	gen_routes(routes, n, v6 ? 16 : 4);
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, root_bits, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+
+	for (op = 0; op < ops; op++) {
+		struct route *r = &routes[rnd() % n];
+
+		if (!r->in || rnd() % 3 == 0) {
+			r->nh = 1 + rnd() % 3;
+			TEST_ASSERT_SUCCESS(tfib_add_route(&f, r), "add failed");
+			r->in = true;
+		} else {
+			TEST_ASSERT_SUCCESS(tfib_del_route(&f, r), "delete failed");
+			r->in = false;
+		}
+		if (op % check_every == 0)
+			TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL),
+				"table check failed after %u operations", op);
+		for (probe = 0; probe < 16; probe++) {
+			memset(a, 0, sizeof(a));
+			if (probe < 6) {
+				/* next to a route */
+				memcpy(a, routes[rnd() % n].k, f.key_len);
+				a[f.key_len - 1] ^= rnd() & 1;
+			} else {
+				for (b = 0; b < f.key_len; b++)
+					a[b] = alphabet[rnd() % RTE_DIM(alphabet)];
+			}
+			TEST_ASSERT_EQUAL(tfib_lookup(&f, a),
+				longest(routes, n, a, DEF_NH),
+				"lookup differs from the longest match");
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (!routes[i].in)
+			continue;
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &routes[i]), "delete failed");
+		routes[i].in = false;
+	}
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "nodes left in an empty table");
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+static int
+test_random_ipv4(void)
+{
+	rng = 88172645463325252ULL;
+	TEST_ASSERT_SUCCESS(random_ops(false, 8, 400, 20000, 1), "root 8");
+	TEST_ASSERT_SUCCESS(random_ops(false, 16, 400, 20000, 10), "root 16");
+	TEST_ASSERT_SUCCESS(random_ops(false, 24, 200, 6000, 1000), "root 24");
+	return TEST_SUCCESS;
+}
+
+static int
+test_random_ipv6(void)
+{
+	rng = 88172645463325252ULL;
+	TEST_ASSERT_SUCCESS(random_ops(true, 8, 300, 10000, 1), "root 8");
+	TEST_ASSERT_SUCCESS(random_ops(true, 16, 400, 20000, 10), "root 16");
+	TEST_ASSERT_SUCCESS(random_ops(true, 24, 200, 6000, 1000), "root 24");
+	return TEST_SUCCESS;
+}
+
+/* A short run of the same, for the fast tests. */
+static int
+test_random_quick(void)
+{
+	rng = 88172645463325252ULL;
+	TEST_ASSERT_SUCCESS(random_ops(false, 8, 200, 1500, 1), "IPv4, root 8");
+	TEST_ASSERT_SUCCESS(random_ops(true, 16, 200, 1500, 10), "IPv6, root 16");
+	TEST_ASSERT_SUCCESS(random_ops(false, 24, 200, 1000, 1000), "IPv4, root 24");
+	return TEST_SUCCESS;
+}
+
+/*
+ * A next hop change rewrites the leaves of the route in place: the shape is
+ * the same, no node is taken nor removed, and the routes below keep theirs.
+ */
+static int
+test_next_hop_change(void)
+{
+	const struct route top = route("20010db8", 32, 1);
+	const struct route mid = route("20010db81111", 48, 2);
+	const struct route low = route("20010db8111122223333", 80, 3);
+	const struct route host = route("20010db8111100000000000000000001", 128, 4);
+	uint8_t in_top[KEY_MAX], in_mid[KEY_MAX];
+	struct pctrie_check before, after;
+	struct tfib f;
+
+	key(in_top, "20010db8ffff");
+	key(in_mid, "20010db81111ffff");
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &top), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &mid), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &low), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &host), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &before), "check failed");
+
+	TEST_ASSERT_SUCCESS(tfib_add(&f, mid.k, mid.len, 20), "change failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &after), "check failed");
+	TEST_ASSERT_EQUAL(after.groups, before.groups, "groups changed");
+	TEST_ASSERT_EQUAL(after.skips, before.skips, "skips changed");
+	TEST_ASSERT_EQUAL(after.free_groups, before.free_groups, "a group was taken");
+	TEST_ASSERT_EQUAL(after.free_skips, before.free_skips, "a skip was taken");
+	TEST_ASSERT_EQUAL(after.waiting, 0, "a node was removed");
+
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 20, "new next hop");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_top), 1, "covering route changed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, low.k), 3, "route below changed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, host.k), 4, "host route below changed");
+
+	/* a delete gives the range back to the covering route */
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &mid), "delete failed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 1, "covering next hop");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, low.k), 3, "route below changed");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &top), "delete failed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), DEF_NH, "default next hop");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, host.k), 4, "host route below changed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+/*
+ * A pool of the smallest size: one chunk of groups, one chunk of skips.
+ * A refused add leaves the table as it was, next hop changes and adds that
+ * need no node still succeed, deletes never fail, and the nodes are reused.
+ */
+static int
+test_full_pool(void)
+{
+	uint8_t k[KEY_MAX] = {0}, g[KEY_MAX] = {0};
+	unsigned int lone, again, i;
+	uint64_t before, after;
+	struct tfib f;
+	int ret = 0;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 24,
+		RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
+
+	/* two /32 of 10.0.0.0/24: one group */
+	g[0] = 10;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 1), "add failed");
+	g[3] = 1;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 2), "add failed");
+	/* lone /32 routes, one skip each, until the pool refuses */
+	for (lone = 0; lone < 5000; lone++) {
+		k[0] = 20 + lone / 256;
+		k[1] = lone % 256;
+		k[2] = 7;
+		k[3] = 7;
+		ret = tfib_add(&f, k, 32, 3);
+		if (ret != 0)
+			break;
+	}
+	TEST_ASSERT_EQUAL(ret, -ENOSPC, "pool never full after %u routes", lone);
+	TEST_ASSERT(lone > 100, "pool full after %u routes only", lone);
+	TEST_ASSERT_SUCCESS(tfib_digest(&f, &before), "check failed");
+	TEST_ASSERT_EQUAL(tfib_add(&f, k, 32, 3), -ENOSPC, "second refusal");
+	TEST_ASSERT_SUCCESS(tfib_digest(&f, &after), "check failed");
+	TEST_ASSERT_EQUAL(after, before, "a refused add changed the table");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), DEF_NH, "refused route is visible");
+
+	k[0] = 20;
+	k[1] = 0;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, k, 32, 4), "next hop change refused");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), 4, "next hop not changed");
+	g[3] = 2;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 5),
+		"route inside an existing group refused");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, g), 5, "route not added");
+
+	/* the group becomes a skip, then disappears */
+	for (i = 0; i < 3; i++) {
+		g[3] = 2 - i;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, g, 32), "delete failed");
+		TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
+	}
+	for (i = 0; i < lone; i++) {
+		k[0] = 20 + i / 256;
+		k[1] = i % 256;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 32), "delete failed");
+	}
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+
+	/* the same routes fit again */
+	for (again = 0; again < 5000; again++) {
+		k[0] = 20 + again / 256;
+		k[1] = again % 256;
+		if (tfib_add(&f, k, 32, 3) != 0)
+			break;
+	}
+	TEST_ASSERT(again >= lone, "%u routes fit, then only %u", lone, again);
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+/*
+ * Groups run out before skips: every group can still become a skip when one
+ * of its two routes is deleted, with no group nor skip left to take.
+ */
+static int
+test_full_pool_groups(void)
+{
+	uint8_t k[KEY_MAX] = {0};
+	unsigned int pairs, i;
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 16,
+		RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
+	/* two /24 that differ in their third byte: one group per pair */
+	k[0] = 10;
+	for (pairs = 0; pairs < 256; pairs++) {
+		k[1] = pairs;
+		k[2] = 0;
+		if (tfib_add(&f, k, 24, 1) != 0)
+			break;
+		k[2] = 1;
+		if (tfib_add(&f, k, 24, 2) != 0) {
+			k[2] = 0;
+			TEST_ASSERT_SUCCESS(tfib_del(&f, k, 24), "delete failed");
+			break;
+		}
+	}
+	TEST_ASSERT(pairs > 10 && pairs < 256, "%u pairs fit", pairs);
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, pairs, 0), "one group per pair");
+
+	for (i = 0; i < pairs; i++) {
+		k[1] = i;
+		k[2] = 1;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 24), "delete failed");
+		k[2] = 0;
+		TEST_ASSERT_EQUAL(tfib_lookup(&f, k), 1, "remaining route");
+	}
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, pairs), "one skip per route");
+	for (i = 0; i < pairs; i++) {
+		k[1] = i;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 24), "delete failed");
+	}
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+	tfib_free(&f);
+	return TEST_SUCCESS;
+}
+
+static struct rte_rcu_qsbr *
+qs_create(void)
+{
+	struct rte_rcu_qsbr *v;
+
+	v = rte_zmalloc(NULL, rte_rcu_qsbr_get_memsize(1), RTE_CACHE_LINE_SIZE);
+	if (v != NULL)
+		rte_rcu_qsbr_init(v, 1);
+	return v;
+}
+
+/*
+ * With an RCU QS variable, removed nodes wait until the reader reports a
+ * quiescent state. A reader that never does makes no update fail nor wait
+ * as long as the pool has free nodes.
+ */
+static int
+test_rcu(void)
+{
+	struct rte_fib6_rcu_config rcu6 = { .mode = RTE_FIB6_QSBR_MODE_SYNC + 1 };
+	struct rte_fib_rcu_config rcu = { .mode = RTE_FIB_QSBR_MODE_SYNC + 1 };
+	struct pctrie_check c;
+	uint8_t k[KEY_MAX] = {10};
+	unsigned int i, round;
+	struct tfib f, f6;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_thread_register(rcu.v, 0), "register failed");
+	rte_rcu_qsbr_thread_online(rcu.v, 0);
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 24, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	/* nodes removed before a reader is declared are free at once */
+	TEST_ASSERT_SUCCESS(tfib_add(&f, k, 32, 1), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_del(&f, k, 32), "delete failed");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EINVAL,
+		"unknown RCU mode accepted");
+	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_rcu6", true, 16, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+	rcu6.v = rcu.v;
+	TEST_ASSERT_EQUAL(rte_fib6_rcu_qsbr_add(f6.fib, &rcu6), -EINVAL,
+		"unknown RCU mode accepted");
+	tfib_free(&f6);
+	rcu.mode = RTE_FIB_QSBR_MODE_DQ;
+	TEST_ASSERT_SUCCESS(rte_fib_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &c), "check failed");
+	TEST_ASSERT_EQUAL(c.waiting, 0, "node waiting without a reader");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EEXIST,
+		"RCU added twice");
+
+	for (round = 0; round < 500; round++) {
+		for (i = 0; i < 8; i++) {
+			k[3] = i;
+			TEST_ASSERT_SUCCESS(tfib_add(&f, k, 32, 1), "add failed");
+		}
+		for (i = 0; i < 8; i++) {
+			k[3] = i;
+			TEST_ASSERT_SUCCESS(tfib_del(&f, k, 32), "delete failed");
+		}
+	}
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &c), "check failed");
+	TEST_ASSERT_EQUAL(c.groups + c.skips, 0, "nodes still in the table");
+	TEST_ASSERT(c.waiting >= 500, "only %" PRIu64 " nodes wait for the reader",
+		c.waiting);
+
+	rte_rcu_qsbr_quiescent(rcu.v, 0);
+	k[3] = 0;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, k, 32, 1), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &c), "check failed");
+	TEST_ASSERT_EQUAL(c.waiting, 0, "nodes not taken back after a grace period");
+
+	rte_rcu_qsbr_thread_offline(rcu.v, 0);
+	rte_rcu_qsbr_thread_unregister(rcu.v, 0);
+	tfib_free(&f);
+	rte_free(rcu.v);
+	return TEST_SUCCESS;
+}
+
+/*
+ * In blocking mode every update waits for the readers: with none online, a
+ * removed node is free as soon as the update returns.
+ */
+static int
+test_rcu_sync(void)
+{
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_SYNC };
+	const struct route a = route("20010db8aa00", 48, 1);
+	const struct route b = route("20010db8aa80", 48, 2);
+	struct pctrie_check c;
+	struct tfib f;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+		"FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &a), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &b), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &c), "check failed");
+	TEST_ASSERT_EQUAL(c.waiting, 0, "node waiting after a blocking add");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &a), "delete failed");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &b), "delete failed");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, &c), "check failed");
+	TEST_ASSERT_EQUAL(c.waiting, 0, "node waiting after a blocking delete");
+	TEST_ASSERT_EQUAL(c.groups + c.skips, 0, "nodes left");
+
+	tfib_free(&f);
+	rte_free(rcu.v);
+	return TEST_SUCCESS;
+}
+
+/*
+ * When the pool is empty but removed nodes wait for readers that are gone,
+ * an add takes them back instead of failing.
+ */
+static int
+test_rcu_pool_exhausted(void)
+{
+	struct rte_fib_rcu_config rcu = { .mode = RTE_FIB_QSBR_MODE_DQ };
+	uint8_t k[KEY_MAX] = {20, 0, 7, 7};
+	unsigned int lone, again, i;
+	struct tfib f;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_thread_register(rcu.v, 0), "register failed");
+	rte_rcu_qsbr_thread_online(rcu.v, 0);
+	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_exhausted", false, 24,
+		RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+
+	for (lone = 0; lone < 5000; lone++) {
+		k[0] = 20 + lone / 256;
+		k[1] = lone % 256;
+		if (tfib_add(&f, k, 32, 3) != 0)
+			break;
+	}
+	/* every skip now waits for the reader, which never reports */
+	for (i = 0; i < lone; i++) {
+		k[0] = 20 + i / 256;
+		k[1] = i % 256;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, k, 32), "delete failed");
+	}
+	rte_rcu_qsbr_thread_offline(rcu.v, 0);
+	for (again = 0; again < lone; again++) {
+		k[0] = 20 + again / 256;
+		k[1] = again % 256;
+		TEST_ASSERT_SUCCESS(tfib_add(&f, k, 32, 3),
+			"add %u refused although nodes only wait", again);
+	}
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(f.dp, NULL), "check failed");
+
+	rte_rcu_qsbr_thread_unregister(rcu.v, 0);
+	tfib_free(&f);
+	rte_free(rcu.v);
+	return TEST_SUCCESS;
+}
+
+/*
+ * A reader thread looks up addresses of a stable route while the writer adds
+ * and deletes routes that split and merge the nodes on its path: it must
+ * always get the next hop of the stable route.
+ */
+#define READER_UPDATES	30000
+
+static struct tfib reader_fib;
+static struct rte_rcu_qsbr *reader_qs;
+static RTE_ATOMIC(bool) reader_stop;
+static RTE_ATOMIC(uint64_t) reader_errors;
+static RTE_ATOMIC(uint64_t) reader_lookups;
+
+static int
+reader_main(void *arg)
+{
+	struct rte_ipv6_addr probe[2];
+	uint64_t nh[2];
+
+	RTE_SET_USED(arg);
+	key(probe[0].a, "20010db81111222233335555");
+	key(probe[1].a, "20010db8111122223333000000000001");
+	rte_rcu_qsbr_thread_register(reader_qs, 0);
+	rte_rcu_qsbr_thread_online(reader_qs, 0);
+	while (!rte_atomic_load_explicit(&reader_stop, rte_memory_order_relaxed)) {
+		rte_fib6_lookup_bulk(reader_fib.fib, probe, nh, 2);
+		if (nh[0] != 1 || nh[1] != 1)
+			rte_atomic_fetch_add_explicit(&reader_errors, 1,
+				rte_memory_order_relaxed);
+		rte_atomic_fetch_add_explicit(&reader_lookups, 1,
+			rte_memory_order_relaxed);
+		rte_rcu_qsbr_quiescent(reader_qs, 0);
+	}
+	rte_rcu_qsbr_thread_offline(reader_qs, 0);
+	rte_rcu_qsbr_thread_unregister(reader_qs, 0);
+	return 0;
+}
+
+static int
+test_rcu_reader(void)
+{
+	const struct route stable = route("20010db8111122223333", 80, 1);
+	/* none of them is longer than the stable route on the probed addresses */
+	struct route churn[] = {
+		route("20010db81111", 48, 2),
+		route("20010db81110", 44, 2),
+		route("20010db811f0", 44, 2),
+		route("20010db8111122223330", 76, 2),
+		route("20010db81111222233f0", 76, 2),
+		route("20010c", 22, 2),
+		route("20010db811112299", 64, 2),
+		route("20010db811112299000000000001", 112, 2),
+		route("2001ff", 24, 2),
+		route("20010db8111122223344", 80, 2),
+		route("20010db8111122223333aaaa", 96, 2),
+		route("2001", 16, 2),
+		route("", 0, 2),
+	};
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	unsigned int worker = rte_get_next_lcore(-1, 1, 0);
+	unsigned int i;
+
+	if (worker == RTE_MAX_LCORE) {
+		printf("Not enough lcores for the reader, skipping\n");
+		return TEST_SKIPPED;
+	}
+	reader_qs = qs_create();
+	TEST_ASSERT_NOT_NULL(reader_qs, "no memory");
+	rcu.v = reader_qs;
+	TEST_ASSERT_SUCCESS(tfib_create(&reader_fib, __func__, true, 16, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(reader_fib.fib, &rcu),
+		"RCU add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&reader_fib, &stable), "add failed");
+
+	rte_atomic_store_explicit(&reader_stop, false, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&reader_errors, 0, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&reader_lookups, 0, rte_memory_order_relaxed);
+	TEST_ASSERT_SUCCESS(rte_eal_remote_launch(reader_main, NULL, worker),
+		"reader launch failed");
+
+	rng = 88172645463325252ULL;
+	for (i = 0; i < READER_UPDATES; i++) {
+		struct route *r = &churn[rnd() % RTE_DIM(churn)];
+
+		if (!r->in)
+			TEST_ASSERT_SUCCESS(tfib_add_route(&reader_fib, r), "add failed");
+		else
+			TEST_ASSERT_SUCCESS(tfib_del_route(&reader_fib, r),
+				"delete failed");
+		r->in = !r->in;
+	}
+	rte_atomic_store_explicit(&reader_stop, true, rte_memory_order_relaxed);
+	rte_eal_wait_lcore(worker);
+
+	TEST_ASSERT(rte_atomic_load_explicit(&reader_lookups,
+		rte_memory_order_relaxed) > 0, "the reader did not run");
+	TEST_ASSERT_EQUAL(rte_atomic_load_explicit(&reader_errors,
+		rte_memory_order_relaxed), 0, "the reader got a wrong next hop");
+	TEST_ASSERT_SUCCESS(rte_fib_pctrie_check(reader_fib.dp, NULL), "check failed");
+	tfib_free(&reader_fib);
+	rte_free(reader_qs);
+	return TEST_SUCCESS;
+}
+
+/*
+ * With RTE_FIB_F_LOOKUP_NETWORK_ORDER the lookup addresses are in network
+ * byte order, the routes still in host byte order.
+ */
+static int
+test_network_order(void)
+{
+	struct rte_fib_pctrie_conf pconf = { .max_size = POOL_SIZE };
+	struct rte_fib_conf conf = {
+		.type = RTE_FIB_PCTRIE,
+		.default_nh = DEF_NH,
+		.max_routes = 16,
+		.flags = RTE_FIB_F_LOOKUP_NETWORK_ORDER,
+		.pctrie.conf = &pconf,
+	};
+	uint32_t ips[5] = {
+		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),	/* the /16, in the root */
+		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),	/* the /32, in the group */
+		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),	/* the /25, in the group */
+		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),	/* the lone /32, a skip */
+		RTE_BE32(RTE_IPV4(11, 0, 0, 1)),	/* no route */
+	};
+	uint64_t nh[5], one;
+	struct rte_fib *fib;
+	unsigned int i;
+
+	fib = rte_fib_create(__func__, SOCKET_ID_ANY, &conf);
+	TEST_ASSERT_NOT_NULL(fib, "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 0, 0), 16, 1), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 9, 7), 32, 2), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 1, 9, 128), 25, 3), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_add(fib, RTE_IPV4(10, 2, 0, 9), 32, 4), "add failed");
+	TEST_ASSERT_SUCCESS(rte_fib_lookup_bulk(fib, ips, nh, 5), "lookup failed");
+	TEST_ASSERT_EQUAL(nh[0], 1, "/16: next hop %" PRIu64, nh[0]);
+	TEST_ASSERT_EQUAL(nh[1], 2, "/32: next hop %" PRIu64, nh[1]);
+	TEST_ASSERT_EQUAL(nh[2], 3, "/25: next hop %" PRIu64, nh[2]);
+	TEST_ASSERT_EQUAL(nh[3], 4, "lone /32: next hop %" PRIu64, nh[3]);
+	TEST_ASSERT_EQUAL(nh[4], DEF_NH, "no route: next hop %" PRIu64, nh[4]);
+	/* a single address takes a path of its own */
+	for (i = 0; i < RTE_DIM(ips); i++) {
+		TEST_ASSERT_SUCCESS(rte_fib_lookup_bulk(fib, &ips[i], &one, 1),
+			"lookup failed");
+		TEST_ASSERT_EQUAL(one, nh[i], "address %u alone: next hop %" PRIu64,
+			i, one);
+	}
+	rte_fib_free(fib);
+	return TEST_SUCCESS;
+}
+
+/* A bulk lookup of any size, shorter and longer than the prefetch distance. */
+static int
+test_bulk(void)
+{
+	const struct route r6 = route("20010db8111122223333", 80, 1);
+	struct rte_ipv6_addr ip6[40];
+	uint32_t ip4[40];
+	uint64_t nh[41];
+	unsigned int n, i;
+	struct tfib f4, f6;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f4, "pctrie_bulk4", false, 24, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_bulk6", true, 16, POOL_SIZE,
+		DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib_add(f4.fib, RTE_IPV4(10, 0, 0, 0), 8, 1), "add");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, &r6), "add failed");
+	for (i = 0; i < RTE_DIM(ip4); i++) {
+		/* even: in the route, odd: outside */
+		ip4[i] = RTE_IPV4(10 + i % 2, i, i, i);
+		memcpy(ip6[i].a, r6.k, KEY_MAX);
+		ip6[i].a[9] ^= i % 2;
+		ip6[i].a[15] = i;
+	}
+	for (n = 0; n <= RTE_DIM(ip4); n++) {
+		memset(nh, 0xa5, sizeof(nh));
+		rte_fib_lookup_bulk(f4.fib, ip4, nh, n);
+		for (i = 0; i < n; i++)
+			TEST_ASSERT_EQUAL(nh[i], i % 2 == 0 ? 1 : DEF_NH,
+				"IPv4 address %u of %u", i, n);
+		TEST_ASSERT_EQUAL(nh[n], UINT64_C(0xa5a5a5a5a5a5a5a5),
+			"IPv4 bulk of %u wrote too far", n);
+		memset(nh, 0xa5, sizeof(nh));
+		rte_fib6_lookup_bulk(f6.fib, ip6, nh, n);
+		for (i = 0; i < n; i++)
+			TEST_ASSERT_EQUAL(nh[i], i % 2 == 0 ? 1 : DEF_NH,
+				"IPv6 address %u of %u", i, n);
+		TEST_ASSERT_EQUAL(nh[n], UINT64_C(0xa5a5a5a5a5a5a5a5),
+			"IPv6 bulk of %u wrote too far", n);
+	}
+	tfib_free(&f4);
+	tfib_free(&f6);
+	return TEST_SUCCESS;
+}
+
+static struct unit_test_suite fib_pctrie_tests = {
+	.suite_name = "fib pctrie autotest",
+	.setup = NULL,
+	.teardown = NULL,
+	.unit_test_cases = {
+		TEST_CASE(test_invalid),
+		TEST_CASE(test_single_route),
+		TEST_CASE(test_skip_split),
+		TEST_CASE(test_siblings),
+		TEST_CASE(test_next_hop_change),
+		TEST_CASE(test_network_order),
+		TEST_CASE(test_bulk),
+		TEST_CASE(test_full_pool),
+		TEST_CASE(test_full_pool_groups),
+		TEST_CASE(test_rcu),
+		TEST_CASE(test_rcu_sync),
+		TEST_CASE(test_rcu_pool_exhausted),
+		TEST_CASE(test_rcu_reader),
+		TEST_CASE(test_random_quick),
+		TEST_CASES_END()
+	}
+};
+
+static int
+test_fib_pctrie(void)
+{
+	return unit_test_suite_runner(&fib_pctrie_tests);
+}
+
+/* The cases that take seconds: exhaustive and long random runs. */
+static struct unit_test_suite fib_pctrie_stress_tests = {
+	.suite_name = "fib pctrie stress autotest",
+	.setup = NULL,
+	.teardown = NULL,
+	.unit_test_cases = {
+		TEST_CASE(test_single_route_root24),
+		TEST_CASE(test_siblings_root24),
+		TEST_CASE(test_order_independence),
+		TEST_CASE(test_random_ipv4),
+		TEST_CASE(test_random_ipv6),
+		TEST_CASES_END()
+	}
+};
+
+static int
+test_fib_pctrie_stress(void)
+{
+	return unit_test_suite_runner(&fib_pctrie_stress_tests);
+}
+
+REGISTER_FAST_TEST(fib_pctrie_autotest, NOHUGE_OK, ASAN_OK, test_fib_pctrie);
+REGISTER_STRESS_TEST(fib_pctrie_stress_autotest, test_fib_pctrie_stress);

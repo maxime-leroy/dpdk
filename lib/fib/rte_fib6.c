@@ -19,6 +19,7 @@
 #include <rte_rib6.h>
 #include <rte_fib6.h>
 
+#include "pctrie.h"
 #include "trie.h"
 #include "fib_log.h"
 
@@ -110,6 +111,14 @@ init_dataplane(struct rte_fib6 *fib, __rte_unused int socket_id,
 		fib->lookup = trie_get_lookup_fn(fib->dp, RTE_FIB6_LOOKUP_DEFAULT);
 		fib->modify = trie_modify;
 		return 0;
+	case RTE_FIB6_PCTRIE:
+		fib->dp = pctrie_create(dp_name, socket_id, conf->pctrie.conf,
+			RTE_IPV6_ADDR_SIZE, conf->default_nh);
+		if (fib->dp == NULL)
+			return -rte_errno;
+		fib->lookup = pctrie_lookup_bulk6;
+		fib->modify = pctrie6_modify;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -164,7 +173,7 @@ rte_fib6_create(const char *name, int socket_id, struct rte_fib6_conf *conf)
 
 	/* Check user arguments. */
 	if ((name == NULL) || (conf == NULL) || (conf->max_routes < 0) ||
-			(conf->type > RTE_FIB6_TRIE)) {
+			(conf->type > RTE_FIB6_PCTRIE)) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -279,6 +288,10 @@ free_dataplane(struct rte_fib6 *fib)
 		return;
 	case RTE_FIB6_TRIE:
 		trie_free(fib->dp);
+		return;
+	case RTE_FIB6_PCTRIE:
+		pctrie_free(fib->dp);
+		return;
 	default:
 		return;
 	}
@@ -342,6 +355,8 @@ rte_fib6_select_lookup(struct rte_fib6 *fib,
 			return -EINVAL;
 		fib->lookup = fn;
 		return 0;
+	case RTE_FIB6_PCTRIE:
+		return type == RTE_FIB6_LOOKUP_DEFAULT ? 0 : -EINVAL;
 	default:
 		return -EINVAL;
 	}
@@ -357,6 +372,12 @@ rte_fib6_rcu_qsbr_add(struct rte_fib6 *fib, struct rte_fib6_rcu_config *cfg)
 	switch (fib->type) {
 	case RTE_FIB6_TRIE:
 		return trie_rcu_qsbr_add(fib->dp, cfg, fib->name);
+	case RTE_FIB6_PCTRIE:
+		if (cfg->mode != RTE_FIB6_QSBR_MODE_DQ &&
+				cfg->mode != RTE_FIB6_QSBR_MODE_SYNC)
+			return -EINVAL;
+		return pctrie_rcu_qsbr_add(fib->dp, cfg->v,
+			cfg->mode == RTE_FIB6_QSBR_MODE_SYNC);
 	default:
 		return -ENOTSUP;
 	}

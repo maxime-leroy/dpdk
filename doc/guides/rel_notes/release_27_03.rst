@@ -62,6 +62,13 @@ New Features
   It has no capacity, so adding an object never fails,
   and the objects removed by one update share a single grace period.
 
+* **Added path-compressed trie to the FIB library.**
+
+  Added the ``RTE_FIB_PCTRIE`` and ``RTE_FIB6_PCTRIE`` dataplane types,
+  one implementation for IPv4 and IPv6.
+  A host route costs one 64-byte node instead of a chain of 256-entry groups,
+  and the structure only depends on the set of routes.
+
 
 Removed Items
 -------------
