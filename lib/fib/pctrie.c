@@ -20,6 +20,8 @@
 #include <rte_fib.h>
 #include <rte_fib6.h>
 #include <rte_fib_pctrie.h>
+#include <rib_internal.h>
+#include <rib6_internal.h>
 
 #include "fib_log.h"
 #include "pctrie.h"
@@ -146,8 +148,11 @@ pool_take(struct rte_fib_pool *p, unsigned int k)
 	return l;
 }
 
-/* Take a chunk from the system and cut it into free nodes of kind k. */
-static bool
+/*
+ * Take a chunk from the system and cut it into free nodes of kind k.
+ * Returns -ENOSPC at the limit of the pool, -ENOMEM without memory.
+ */
+static int
 pool_carve(struct rte_fib_pool *p, unsigned int k)
 {
 	uint8_t *mem;
@@ -155,7 +160,7 @@ pool_carve(struct rte_fib_pool *p, unsigned int k)
 
 	if (p->max_size != 0 &&
 			(size_t)(p->live_chunks + 1) * PCTRIE_CHUNK_SIZE > p->max_size)
-		return false;
+		return -ENOSPC;
 	/* the entry of a chunk given back, when there is one, or a new one */
 	i = p->nb_chunks;
 	if (p->live_chunks < p->nb_chunks) {
@@ -169,14 +174,14 @@ pool_carve(struct rte_fib_pool *p, unsigned int k)
 			cap * sizeof(*chunks), 0, p->socket_id);
 
 		if (chunks == NULL)
-			return false;
+			return -ENOMEM;
 		p->chunks = chunks;
 		p->chunks_cap = cap;
 	}
 	mem = rte_malloc_socket(NULL, PCTRIE_CHUNK_SIZE, RTE_CACHE_LINE_SIZE,
 				p->socket_id);
 	if (mem == NULL)
-		return false;
+		return -ENOMEM;
 	if (i == p->nb_chunks)
 		p->nb_chunks++;
 	p->live_chunks++;
@@ -188,7 +193,7 @@ pool_carve(struct rte_fib_pool *p, unsigned int k)
 		pool_put(p, n);
 	}
 	p->kind[k].total += per_chunk(k);
-	return true;
+	return 0;
 }
 
 /* Give a chunk whose nodes are all free back to the system. */
@@ -237,56 +242,69 @@ retire(struct pctrie_tbl *t, void *node)
 	rte_rcu_qsbr_list_add(&t->pool->wait, &l->wait);
 }
 
-static bool
-pool_has(const struct rte_fib_pool *p, const uint32_t need[PCTRIE_KINDS],
-	 uint64_t skips_kept)
+/*
+ * The nodes of kind k the pool owns, free, in a table or waiting for the
+ * lookups, so that no delete and no next hop change ever lacks one.
+ *
+ * A table only holds its visible routes, a subset of all its routes, and
+ * whatever the updates, it holds a subset. The table of a subset of routes
+ * never has more groups than the table of all of them, nor more skips than
+ * its groups and skips together. The pool owns that much for all the routes
+ * of its tables, plus what one add takes before the nodes it replaces are
+ * removed.
+ */
+static uint64_t
+kept(const struct rte_fib_pool *p, unsigned int k)
 {
-	const struct pctrie_nodes *s = &p->kind[PCTRIE_K_SKIP];
+	uint64_t groups = p->kind[PCTRIE_K_GROUP].all;
 
-	return p->kind[PCTRIE_K_GROUP].n_free >= need[PCTRIE_K_GROUP] &&
-		s->n_free >= need[PCTRIE_K_SKIP] &&
-		s->n_free + s->waiting >= skips_kept;
+	if (k == PCTRIE_K_GROUP)
+		return groups + ADD_GROUPS;
+	return groups + p->kind[PCTRIE_K_SKIP].all + ADD_SKIPS;
+}
+
+/*
+ * The first kind of node the pool lacks to give need[k] nodes of each kind k
+ * at once and to own its due, or PCTRIE_KINDS if it lacks none.
+ */
+static unsigned int
+pool_short(const struct rte_fib_pool *p, const uint32_t need[PCTRIE_KINDS])
+{
+	unsigned int k;
+
+	for (k = 0; k < PCTRIE_KINDS; k++)
+		if (p->kind[k].n_free < need[k] || p->kind[k].total < kept(p, k))
+			return k;
+	return PCTRIE_KINDS;
 }
 
 /*
  * Make sure that need[k] nodes of each kind k can be taken at once, and that
- * the pool owns skips_kept skips that are free or waiting for the lookups.
- * The nodes removed from any table of the pool count.
+ * the pool owns its due. The nodes removed from any table of the pool count.
+ * Returns -ENOSPC when the pool is at its limit, -ENOMEM without memory.
  */
-static bool
-pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS],
-	     uint64_t skips_kept)
+static int
+pool_reserve(struct pctrie_tbl *t, const uint32_t need[PCTRIE_KINDS])
 {
 	struct rte_fib_pool *p = t->pool;
+	unsigned int k;
+	int ret = 0;
 
-	if (pool_has(p, need, skips_kept))
-		return true;
+	if (pool_short(p, need) == PCTRIE_KINDS)
+		return 0;
 	rte_rcu_qsbr_list_reclaim(&p->wait);
-	while (!pool_has(p, need, skips_kept)) {
-		if (!pool_carve(p, p->kind[PCTRIE_K_GROUP].n_free < need[PCTRIE_K_GROUP] ?
-				PCTRIE_K_GROUP : PCTRIE_K_SKIP))
+	while ((k = pool_short(p, need)) != PCTRIE_KINDS) {
+		ret = pool_carve(p, k);
+		if (ret != 0)
 			break;
 	}
-	if (pool_has(p, need, skips_kept))
-		return true;
+	if (k == PCTRIE_KINDS)
+		return 0;
 	/* Last resort: wait for the lookups that hold the removed nodes. */
 	if (rte_rcu_qsbr_list_count(&p->wait) == 0)
-		return false;
+		return ret;
 	rte_rcu_qsbr_list_flush(&p->wait);
-	return pool_has(p, need, skips_kept);
-}
-
-/*
- * A delete must never fail, yet it takes skips: a group left with one branch
- * becomes a skip, two skips in a row become one. The pool therefore keeps,
- * free or waiting for the lookups, 2 skips for each group and 1 for each skip
- * of its tables, counting the nodes an add may take.
- */
-static uint64_t
-skips_kept(const struct rte_fib_pool *p)
-{
-	return ADD_SKIPS + 2 * (p->kind[PCTRIE_K_GROUP].used + ADD_GROUPS) +
-		p->kind[PCTRIE_K_SKIP].used + ADD_SKIPS;
+	return pool_short(p, need) == PCTRIE_KINDS ? 0 : ret;
 }
 
 /*
@@ -301,43 +319,49 @@ add_reserve(struct pctrie_tbl *t)
 		[PCTRIE_K_SKIP] = ADD_SKIPS,
 	};
 
-	return pool_reserve(t, need, skips_kept(t->pool));
+	return pool_reserve(t, need) == 0;
+}
+
+/* The pool owns the skips of every possible delete. */
+static bool
+del_reserve(struct pctrie_tbl *t)
+{
+	static const uint32_t need[PCTRIE_KINDS] = {
+		[PCTRIE_K_SKIP] = DEL_SKIPS,
+	};
+
+	return pool_reserve(t, need) == 0;
+}
+
+/*
+ * An empty chunk of nodes of kind k can be given back: another one stays for
+ * the next updates, and the pool owns its due without it.
+ */
+static bool
+pool_can_give(const struct rte_fib_pool *p, unsigned int k)
+{
+	return p->kind[k].n_empty > 1 &&
+		p->kind[k].total >= per_chunk(k) + kept(p, k);
 }
 
 /*
  * Give back the chunks whose nodes are all free, but one of each kind for the
- * next updates, and the skips the deletes may need.
+ * next updates, and the nodes the pool must own.
  */
 static void
 pool_shrink(struct rte_fib_pool *p)
 {
-	const struct pctrie_nodes *s = &p->kind[PCTRIE_K_SKIP];
 	uint32_t i = p->nb_chunks;
 
-	while (i-- > 0 && (p->kind[PCTRIE_K_GROUP].n_empty > 1 || s->n_empty > 1)) {
+	/* the chunks are only walked when one of them can be given back */
+	while (i-- > 0 && (pool_can_give(p, PCTRIE_K_GROUP) ||
+			pool_can_give(p, PCTRIE_K_SKIP))) {
 		const struct pctrie_chunk *c = &p->chunks[i];
 
-		if (c->mem == NULL || c->n_free != per_chunk(c->kind) ||
-				p->kind[c->kind].n_empty <= 1)
-			continue;
-		if (c->kind == PCTRIE_K_SKIP && s->n_free + s->waiting <
-				per_chunk(PCTRIE_K_SKIP) + skips_kept(p))
-			continue;
-		pool_give_back(p, i);
+		if (c->mem != NULL && c->n_free == per_chunk(c->kind) &&
+				pool_can_give(p, c->kind))
+			pool_give_back(p, i);
 	}
-}
-
-/* add_reserve() has kept the skips of every possible delete. */
-static bool
-del_reserve(struct pctrie_tbl *t)
-{
-	const struct pctrie_nodes *n = t->pool->kind;
-	uint64_t skips = 2 * n[PCTRIE_K_GROUP].used + n[PCTRIE_K_SKIP].used;
-	const uint32_t need[PCTRIE_KINDS] = {
-		[PCTRIE_K_SKIP] = RTE_MIN(skips, (uint64_t)DEL_SKIPS),
-	};
-
-	return pool_reserve(t, need, 0);
 }
 
 /* A group whose 256 slots hold the entry fill. */
@@ -921,10 +945,26 @@ check_slot(struct check_ctx *ctx, uint64_t e, unsigned int d)
 static void
 check_table(struct check_ctx *ctx)
 {
+	const struct pctrie_tbl *t = ctx->t;
+	uint64_t groups = t->all[PCTRIE_K_GROUP], skips = t->all[PCTRIE_K_SKIP];
 	uint32_t i;
 
-	for (i = 0; i < UINT32_C(1) << ctx->t->root_bits; i++)
-		check_slot(ctx, ld(&ctx->t->root[i]), ctx->t->root_bits);
+	for (i = 0; i < UINT32_C(1) << t->root_bits; i++)
+		check_slot(ctx, ld(&t->root[i]), t->root_bits);
+	ctx->res.all_groups = groups;
+	ctx->res.all_skips = skips;
+	/* the routes shown are a subset of all of them, or all of them */
+	if (t->hide)
+		CHECK(ctx, ctx->res.groups <= groups &&
+			ctx->res.skips <= groups + skips,
+			"%" PRIu64 " groups and %" PRIu64 " skips in the table, more "
+			"than with all the routes (%" PRIu64 " and %" PRIu64 ")",
+			ctx->res.groups, ctx->res.skips, groups, skips);
+	else
+		CHECK(ctx, ctx->res.groups == groups && ctx->res.skips == skips,
+			"%" PRIu64 " groups and %" PRIu64 " skips in the table, %"
+			PRIu64 " and %" PRIu64 " counted",
+			ctx->res.groups, ctx->res.skips, groups, skips);
 }
 
 /* The free nodes of each chunk, and the counters of the pool about them. */
@@ -996,6 +1036,8 @@ rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
 		check_table(&one);
 		all.res.groups += one.res.groups;
 		all.res.skips += one.res.skips;
+		all.res.all_groups += one.res.all_groups;
+		all.res.all_skips += one.res.all_skips;
 		all.failed |= one.failed;
 		if (u == t)
 			ctx = one;
@@ -1013,10 +1055,12 @@ rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
 		"groups lost: %" PRIu64 " used, %u free, %" PRIu64 " waiting, "
 		"%" PRIu64 " in the pool",
 		g->used, g->n_free, g->waiting, g->total);
-	CHECK(&all, s->n_free + s->waiting >= 2 * g->used + s->used,
-		"%u free and %" PRIu64 " waiting skips: deletes may fail with %"
-		PRIu64 " groups and %" PRIu64 " skips",
-		s->n_free, s->waiting, g->used, s->used);
+	CHECK(&all, all.res.all_groups == g->all && all.res.all_skips == s->all,
+		"nodes of all the routes not counted by the pool");
+	CHECK(&all, g->total >= g->all && s->total >= g->all + s->all,
+		"%" PRIu64 " groups and %" PRIu64 " skips owned for %" PRIu64
+		" groups and %" PRIu64 " skips of all the routes: updates may fail",
+		g->total, s->total, g->all, s->all);
 	CHECK(&all, s->used + s->n_free + s->waiting == s->total,
 		"skips lost: %" PRIu64 " used, %u free, %" PRIu64 " waiting, "
 		"%" PRIu64 " in the pool",
@@ -1028,6 +1072,15 @@ rte_fib_pctrie_check(void *dp, struct pctrie_check *res)
 	if (res != NULL)
 		*res = ctx.res;
 	return all.failed ? -EINVAL : 0;
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_fib_pctrie_write_all)
+void
+rte_fib_pctrie_write_all(void *dp)
+{
+	struct pctrie_tbl *t = dp;
+
+	t->hide = false;
 }
 
 /*
@@ -1089,9 +1142,13 @@ pctrie_pool_get_stats(struct rte_fib_pool *p, struct rte_fib_pool_stats *stats)
 
 	stats->used = 0;
 	stats->waiting = 0;
+	stats->reserved = 0;
 	for (k = 0; k < PCTRIE_KINDS; k++) {
 		stats->used += p->kind[k].used * node_size[k];
 		stats->waiting += p->kind[k].waiting * node_size[k];
+		/* nothing is kept while no route takes a node */
+		if (p->kind[PCTRIE_K_GROUP].all + p->kind[PCTRIE_K_SKIP].all != 0)
+			stats->reserved += kept(p, k) * node_size[k];
 	}
 	stats->size = (size_t)p->live_chunks * PCTRIE_CHUNK_SIZE;
 	stats->max_size = p->max_size;
@@ -1149,6 +1206,7 @@ pctrie_create(const char *name, int socket_id,
 	t->root_bytes = root_bits / 8;
 	t->key_len = key_len;
 	t->def_nh = def_nh;
+	t->hide = true;
 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
 		init(&t->root[i], LEAF(def_nh, -1));
 	TAILQ_INSERT_TAIL(&pool->tables, t, next);
@@ -1161,12 +1219,15 @@ pctrie_free(void *dp)
 {
 	struct pctrie_tbl *t = dp;
 	struct rte_fib_pool *p;
+	unsigned int k;
 	uint32_t i;
 
 	if (t == NULL)
 		return;
 	p = t->pool;
 	TAILQ_REMOVE(&p->tables, t, next);
+	for (k = 0; k < PCTRIE_KINDS; k++)
+		p->kind[k].all -= t->all[k];
 	/* no lookup can reach its nodes */
 	for (i = 0; i < UINT32_C(1) << t->root_bits; i++)
 		free_below(p, ld(&t->root[i]));
@@ -1453,7 +1514,9 @@ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
 /*
  * Routes.
  *
- * The RIB of the FIB holds all the routes, and the table holds them too.
+ * The RIB of the FIB holds all the routes. A route that has the next hop of
+ * its covering route is hidden: it is not written to the table, since the
+ * lookups find that next hop above it. The table holds the visible routes.
  */
 
 /* The RIB of a FIB, used through keys of address bytes in network order. */
@@ -1565,16 +1628,288 @@ rib_parent(const struct rib *r, void *node, struct route *parent)
 	return true;
 }
 
-/* The leaf of the route above a route, or of the default. */
+/* The routes covered by a route and by no other route between: its children. */
+static void *
+rib_next_child(const struct rib *r, const struct route *rt, void *last)
+{
+	struct rte_ipv6_addr ip;
+
+	if (r->v6 == NULL)
+		return rte_rib_get_nxt(r->v4, key_to_ip4(rt->key), rt->len, last,
+				       RTE_RIB_GET_NXT_COVER);
+	memcpy(ip.a, rt->key, sizeof(ip.a));
+	return rte_rib6_get_nxt(r->v6, &ip, rt->len, last, RTE_RIB6_GET_NXT_COVER);
+}
+
+/*
+ * Length of the common prefix of the routes strictly longer than depth within
+ * key/depth, or -1 for none.
+ */
+static int
+rib_below(const struct rib *r, const uint8_t *key, unsigned int depth)
+{
+	struct rte_ipv6_addr ip;
+
+	if (r->v6 == NULL)
+		return rte_rib_get_below(r->v4, key_to_ip4(key), depth, NULL);
+	memcpy(ip.a, key, sizeof(ip.a));
+	return rte_rib6_get_below(r->v6, &ip, depth, NULL);
+}
+
+/* What the RIB tells about one slot on the path of a key. */
+struct below {
+	int len;	/* what rib_below() returns for the slot */
+	bool route;	/* a route ends at the slot */
+	uint8_t rep[PCTRIE_KEY_MAX];	/* a key with that common prefix, when len is not -1 */
+};
+
+/*
+ * The slots of a route of length len: those on its path from the root, and
+ * the one where it ends when routes can go on below it.
+ */
+static unsigned int
+path_slots(const struct pctrie_tbl *t, unsigned int len)
+{
+	unsigned int n;
+
+	if (len <= t->root_bits)
+		return 0;
+	n = (len - t->root_bits + 7) / 8;
+	if ((len - t->root_bits) % 8 == 0 && len < 8u * t->key_len)
+		n++;
+	return n;
+}
+
+/* Ask the RIB about the first n slots on the path of a key, in one walk. */
+static void
+rib_path(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+	 unsigned int n, struct below *b)
+{
+	struct rte_rib6_below b6[PCTRIE_KEY_MAX];
+	struct rte_rib_below b4[PCTRIE_KEY_MAX];
+	struct rte_ipv6_addr ip;
+	unsigned int i;
+
+	if (r->v6 == NULL) {
+		rte_rib_get_below_path(r->v4, key_to_ip4(key), t->root_bits, 8,
+				       n, b4);
+		for (i = 0; i < n; i++) {
+			b[i].len = b4[i].len;
+			b[i].route = b4[i].route;
+			if (b4[i].len >= 0)
+				key_from_ip4(b[i].rep, b4[i].rep);
+		}
+		return;
+	}
+	memcpy(ip.a, key, sizeof(ip.a));
+	rte_rib6_get_below_path(r->v6, &ip, t->root_bits, 8, n, b6);
+	for (i = 0; i < n; i++) {
+		b[i].len = b6[i].len;
+		b[i].route = b6[i].route;
+		if (b6[i].len >= 0)
+			memcpy(b[i].rep, b6[i].rep.a, sizeof(b6[i].rep.a));
+	}
+}
+
+/*
+ * Counting the nodes of the table that would hold all the routes.
+ *
+ * Take the routes strictly longer than d within a slot of depth d (a multiple
+ * of 8, from the root bits on). With none, the slot is a leaf. If they do not
+ * all share the next byte, or one ends inside it, the slot is a group. Else
+ * the slot is part of a skip, and starts one when it is a root slot, when the
+ * slot above is not part of a skip, or when a route ends at depth d. The
+ * common prefix of the routes below a slot, read from the RIB, tells all.
+ * Adding or deleting a route only changes the slots on its path and the slots
+ * that followed them in a skip.
+ */
+
+/*
+ * In the RIB without a route: the slots of its path whose routes share the
+ * next byte while the route does not follow it. With the route they become
+ * groups, and the slot that followed each in a skip starts one, if it did not.
+ * Return how many skips start so.
+ */
+static int64_t
+cut_count(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+	  unsigned int len, const struct below *b)
+{
+	unsigned int d = t->root_bits;
+	int64_t skips = 0;
+	unsigned int i;
+
+	for (i = 0; d < len; i++, d += 8) {
+		const uint8_t *rep = b[i].rep;
+
+		if (b[i].len < (int)d + 8)
+			continue;
+		if (len >= d + 8 && rep[d / 8] == key[d / 8])
+			continue;
+		if (rib_below(r, rep, d + 8) >= (int)d + 16 &&
+				rib_find(r, rep, d + 8) == NULL)
+			skips++;
+	}
+	return skips;
+}
+
+/*
+ * Count in n[] the nodes of the slots on the path of a route, the i-th one at
+ * depth root_bits + 8 * i, with the routes the RIB holds. When the RIB does
+ * not hold that route (held false), count out the skips it starts off its
+ * path.
+ */
+static void
+path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+	   unsigned int len, bool held, int64_t n[PCTRIE_KINDS])
+{
+	unsigned int slots = path_slots(t, len);
+	struct below b[PCTRIE_KEY_MAX];
+	unsigned int d = t->root_bits;
+	unsigned int i;
+
+	n[PCTRIE_K_GROUP] = 0;
+	n[PCTRIE_K_SKIP] = 0;
+	rib_path(t, r, key, slots, b);
+	for (i = 0; i < slots && b[i].len >= 0; i++, d += 8) {
+		if (b[i].len < (int)d + 8)
+			n[PCTRIE_K_GROUP]++;
+		/* a route ending at a slot cuts the skip there */
+		else if (i == 0 || b[i].route || b[i - 1].len < (int)d)
+			n[PCTRIE_K_SKIP]++;
+	}
+	if (!held)
+		n[PCTRIE_K_SKIP] -= cut_count(t, r, key, len, b);
+}
+
+/* The nodes of all the routes of a table went from n0 to n1. */
+static void
+all_count(struct pctrie_tbl *t, const int64_t n0[PCTRIE_KINDS],
+	  const int64_t n1[PCTRIE_KINDS])
+{
+	unsigned int k;
+
+	for (k = 0; k < PCTRIE_KINDS; k++) {
+		t->all[k] += n1[k] - n0[k];
+		t->pool->kind[k].all += n1[k] - n0[k];
+	}
+}
+
+/*
+ * Hiding.
+ */
+
+/* A route below one of that length and next hop (len < 0: none) is hidden. */
+static bool
+hidden_below(const struct pctrie_tbl *t, int parent_len, uint64_t parent_nh,
+	     uint64_t nh)
+{
+	return t->hide && parent_len >= 0 && parent_nh == nh;
+}
+
+static void
+parent_of(const struct rib *r, const struct route *rt, int *len, uint64_t *nh)
+{
+	struct route parent;
+
+	*len = -1;
+	*nh = 0;
+	if (rib_parent(r, rt->node, &parent)) {
+		*len = parent.len;
+		*nh = parent.nh;
+	}
+}
+
+/* The leaf of the first visible route above a route, or of the default. */
 static uint64_t
 leaf_above(const struct pctrie_tbl *t, const struct rib *r,
 	   const struct route *rt)
 {
-	struct route p;
+	struct route p, pp;
 
 	if (!rib_parent(r, rt->node, &p))
 		return LEAF(t->def_nh, -1);
+	/* a hidden route has the next hop of the route above it */
+	while (t->hide && rib_parent(r, p.node, &pp) && pp.nh == p.nh)
+		p = pp;
 	return LEAF(p.nh, p.len);
+}
+
+/*
+ * The children of a route see above them a route of length len_before and
+ * next hop nh_before, then one of len_after and nh_after. Write the children
+ * it stops hiding. This is done before the change itself, while the lookups
+ * still find their next hop above them, so that it changes nothing for them.
+ * Return how many children it starts hiding.
+ */
+static uint32_t
+children_show(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	      int len_before, uint64_t nh_before, int len_after, uint64_t nh_after)
+{
+	uint32_t hide = 0;
+	struct route c;
+	void *node = NULL;
+	bool before, after;
+
+	/* nothing is hidden below no route */
+	if (!t->hide || (len_before < 0 && len_after < 0))
+		return 0;
+	while ((node = rib_next_child(r, rt, node)) != NULL) {
+		rib_route(r, node, &c);
+		before = hidden_below(t, len_before, nh_before, c.nh);
+		after = hidden_below(t, len_after, nh_after, c.nh);
+		if (before && !after)
+			/* the pool owns the nodes of all the routes */
+			RTE_VERIFY(pctrie_add(t, c.key, c.len, c.nh) == 0);
+		hide += !before && after;
+	}
+	return hide;
+}
+
+/*
+ * Remove the children it starts hiding, after the change, once the lookups
+ * find their next hop above them: leaf is the leaf of that route above. The
+ * walk stops once hide children are removed.
+ */
+static void
+children_hide(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	      int len_before, uint64_t nh_before, int len_after, uint64_t nh_after,
+	      uint64_t leaf, uint32_t hide)
+{
+	struct route c;
+	void *node = NULL;
+
+	while (hide > 0 && (node = rib_next_child(r, rt, node)) != NULL) {
+		rib_route(r, node, &c);
+		if (!hidden_below(t, len_before, nh_before, c.nh) &&
+				hidden_below(t, len_after, nh_after, c.nh)) {
+			RTE_VERIFY(pctrie_del(t, c.key, c.len, leaf) == 0);
+			hide--;
+		}
+	}
+}
+
+/* Change the next hop of a route of the RIB. */
+static void
+route_change(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	     uint64_t nh)
+{
+	bool was_hidden, now_hidden;
+	uint32_t hide;
+	uint64_t pnh;
+	int plen;
+
+	parent_of(r, rt, &plen, &pnh);
+	was_hidden = hidden_below(t, plen, pnh, rt->nh);
+	now_hidden = hidden_below(t, plen, pnh, nh);
+
+	hide = children_show(t, r, rt, rt->len, rt->nh, rt->len, nh);
+	rib_set_nh(r, rt->node, nh);
+	if (!now_hidden)
+		RTE_VERIFY(pctrie_add(t, rt->key, rt->len, nh) == 0);
+	else if (!was_hidden)
+		RTE_VERIFY(pctrie_del(t, rt->key, rt->len, leaf_above(t, r, rt)) == 0);
+	children_hide(t, r, rt, rt->len, rt->nh, rt->len, nh, now_hidden ?
+		leaf_above(t, r, rt) : LEAF(nh, rt->len), hide);
 }
 
 /* Add a route to the RIB, or change its next hop. */
@@ -1582,28 +1917,45 @@ static int
 route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len, uint64_t nh)
 {
+	static const uint32_t none[PCTRIE_KINDS];
+	int64_t n0[PCTRIE_KINDS], n1[PCTRIE_KINDS];
 	struct route rt;
+	uint32_t hide;
+	uint64_t pnh;
 	void *node;
-	int ret;
+	int plen, ret;
 
 	node = rib_find(r, key, len);
 	if (node != NULL) {
 		rib_route(r, node, &rt);
-		if (rt.nh == nh)
-			return 0;
-		ret = pctrie_add(t, key, len, nh);
-		if (ret == 0)
-			rib_set_nh(r, node, nh);
-		return ret;
+		if (rt.nh != nh)
+			route_change(t, r, &rt, nh);
+		return 0;
 	}
 
+	path_nodes(t, r, key, len, false, n0);
 	node = rib_insert(r, key, len, nh);
 	if (node == NULL)
 		return -rte_errno;
-	ret = pctrie_add(t, key, len, nh);
-	if (ret != 0)
+	path_nodes(t, r, key, len, true, n1);
+	all_count(t, n0, n1);
+	/* own the nodes this route may take one day, visible or not */
+	ret = path_slots(t, len) != 0 ? pool_reserve(t, none) : 0;
+	if (ret != 0) {
+		all_count(t, n1, n0);
 		rib_remove(r, key, len);
-	return ret;
+		return ret;
+	}
+
+	rib_route(r, node, &rt);
+	parent_of(r, &rt, &plen, &pnh);
+	hide = children_show(t, r, &rt, plen, pnh, rt.len, nh);
+	if (!hidden_below(t, plen, pnh, nh))
+		RTE_VERIFY(pctrie_add(t, key, len, nh) == 0);
+	children_hide(t, r, &rt, plen, pnh, rt.len, nh,
+		hidden_below(t, plen, pnh, nh) ? leaf_above(t, r, &rt) :
+		LEAF(nh, len), hide);
+	return 0;
 }
 
 /* Delete a route from the RIB. */
@@ -1611,18 +1963,29 @@ static int
 route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len)
 {
+	int64_t n0[PCTRIE_KINDS], n1[PCTRIE_KINDS];
 	struct route rt;
+	uint64_t pnh, leaf;
+	uint32_t hide;
 	void *node;
-	int ret;
+	int plen;
 
 	node = rib_find(r, key, len);
 	if (node == NULL)
 		return -ENOENT;
 	rib_route(r, node, &rt);
-	ret = pctrie_del(t, key, len, leaf_above(t, r, &rt));
-	if (ret != 0)
-		return ret;
+	parent_of(r, &rt, &plen, &pnh);
+	leaf = leaf_above(t, r, &rt);
+
+	hide = children_show(t, r, &rt, rt.len, rt.nh, plen, pnh);
+	if (!hidden_below(t, plen, pnh, rt.nh))
+		RTE_VERIFY(pctrie_del(t, key, len, leaf) == 0);
+	children_hide(t, r, &rt, rt.len, rt.nh, plen, pnh, leaf, hide);
+
+	path_nodes(t, r, key, len, true, n0);
 	rib_remove(r, key, len);
+	path_nodes(t, r, key, len, false, n1);
+	all_count(t, n0, n1);
 	return 0;
 }
 

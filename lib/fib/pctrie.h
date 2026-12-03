@@ -113,6 +113,7 @@ struct pctrie_nodes {
 	uint64_t used;		/* in the tables */
 	uint64_t waiting;	/* removed, waiting for the lookups */
 	uint64_t total;		/* cut from the chunks so far */
+	uint64_t all;		/* in the tables of all their routes */
 };
 
 /* Memory taken from the system at once, and cut into nodes of one kind. */
@@ -153,9 +154,13 @@ struct pctrie_tbl {
 	uint8_t root_shift;	/* 32 - root_bits */
 	uint8_t root_bytes;	/* root_bits / 8 */
 	uint8_t key_len;	/* 4 or 16 */
+	/* no route with the next hop of its covering route is written */
+	bool hide;
 	bool rcu_sync;
 	struct rte_rcu_qsbr *v;
 	uint64_t def_nh;
+	/* nodes of each kind of the table that would hold all the routes */
+	uint64_t all[PCTRIE_KINDS];
 	struct rte_fib_pool *pool;
 	TAILQ_ENTRY(pctrie_tbl) next;	/* in the tables of the pool */
 	/* indexed by the first root_bits of the key */
@@ -281,6 +286,8 @@ struct pctrie_check {
 	uint64_t waiting;	/* removed from the tables, waiting for the lookups */
 	uint64_t free_groups;	/* groups of the pool that can be taken at once */
 	uint64_t free_skips;	/* skips of the pool that can be taken at once */
+	uint64_t all_groups;	/* groups of the table of all the routes */
+	uint64_t all_skips;	/* skips of the table of all the routes */
 	uint64_t digest;	/* equal for two tables of the same shape */
 };
 
@@ -294,5 +301,14 @@ struct pctrie_check {
 __rte_internal
 int
 rte_fib_pctrie_check(void *dp, struct pctrie_check *res);
+
+/*
+ * From now on, write every route of the FIB to its table, also the routes
+ * with the next hop of their covering route. The unit tests compare a FIB
+ * with such a table. To be called before the first route is added.
+ */
+__rte_internal
+void
+rte_fib_pctrie_write_all(void *dp);
 
 #endif /* _PCTRIE_H_ */

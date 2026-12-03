@@ -151,8 +151,10 @@ Every entry is 64 bits long and holds either a next hop
 or a pointer to a group or a skip.
 A next hop is written to every entry its route covers,
 so a lookup never goes back up.
-The shape of the structure only depends on the set of routes:
-it does not depend on the order of the updates nor on the next hop values.
+A route that has the next hop of its covering route is not written:
+the lookups find that next hop above it.
+The shape of the structure only depends on the routes written:
+it does not depend on the order of the updates.
 A host route below a covering route costs one skip
 instead of a chain of 256-entry groups.
 
@@ -186,17 +188,22 @@ can be shared by any number of IPv4 and IPv6 FIBs.
 It lives until it is released by ``rte_fib_pool_free()``
 and its last FIB is freed.
 ``rte_fib_pool_get_stats()`` reports the memory of the nodes in use,
-of the nodes waiting for the readers, and of the pool.
+of the nodes waiting for the readers, of the nodes kept for all the routes,
+and of the pool.
 A pool has no lock: the application must serialize the calls
 that create, change or free the FIBs sharing a pool,
 and the calls on the pool itself.
 A FIB that is freed gives its nodes back to the pool at once.
 
-An add that needs nodes the pool cannot provide fails with ``-ENOSPC``
-and leaves the FIB unchanged.
-Next hop changes and adds that need no node never fail.
-The nodes that the deletes of all the FIBs of a pool may need are kept aside,
-so deletes never fail.
+A pool owns the nodes that all the routes of its FIBs would take,
+written or not, so that writing the routes that are not
+when their covering route goes or changes its next hop never fails.
+The ``reserved`` statistic of the pool is the memory of these nodes:
+the pool does not give it back, even when few of them are in use.
+An add that needs nodes the pool cannot provide leaves the FIB unchanged.
+It fails with ``-ENOSPC`` when the pool is at its limit,
+and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
+Deletes and next hop changes never fail.
 
 With an RCU QSBR variable attached by ``rte_fib_rcu_qsbr_add()``
 or ``rte_fib6_rcu_qsbr_add()``, the nodes removed by an update wait

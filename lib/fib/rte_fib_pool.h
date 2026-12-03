@@ -70,6 +70,11 @@ struct rte_fib_pool_conf {
 struct rte_fib_pool_stats {
 	size_t used;		/**< Memory of the nodes in the FIBs. */
 	size_t waiting;		/**< Memory of nodes removed, waiting for the readers. */
+	/**
+	 * Memory of the nodes the pool keeps for all the routes of its FIBs,
+	 * written to their tables or not. The pool does not give it back.
+	 */
+	size_t reserved;
 	size_t size;		/**< Memory taken from the system. */
 	size_t max_size;	/**< Most memory the pool may take, 0 for no limit. */
 };
