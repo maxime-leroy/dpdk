@@ -3,6 +3,8 @@
  * Copyright(c) 2019 Intel Corporation
  */
 
+#define ALLOW_INTERNAL_API
+
 #include "test.h"
 
 #include <stdio.h>
@@ -11,6 +13,8 @@
 
 #include <rte_ip.h>
 #include <rte_rib.h>
+
+#include "rib_internal.h"
 
 typedef int32_t (*rte_rib_test)(void);
 
@@ -323,6 +327,120 @@ test_tree_traversal(void)
 	return TEST_SUCCESS;
 }
 
+/*
+ * One walk of the tree for every prefix of an address tells what one query
+ * for each of them tells, and whether the prefix is a route.
+ */
+static int32_t
+below_path_ok(struct rte_rib *rib, uint32_t ip)
+{
+	struct rte_rib_below all[32 + 1], bytes[4];
+	unsigned int depth, i;
+	uint32_t rep;
+	int len;
+
+	rte_rib_get_below_path(rib, ip, 0, 1, RTE_DIM(all), all);
+	for (depth = 0; depth < RTE_DIM(all); depth++) {
+		len = rte_rib_get_below(rib, ip, depth, &rep);
+		RTE_TEST_ASSERT(all[depth].len == len &&
+			(len < 0 || all[depth].rep == rep),
+			"prefix of %u bits: not the answer of one query\n", depth);
+		RTE_TEST_ASSERT(all[depth].route ==
+			(rte_rib_lookup_exact(rib, ip, depth) != NULL),
+			"prefix of %u bits: wrong route flag\n", depth);
+	}
+	/* from a prefix on, a byte at a time */
+	rte_rib_get_below_path(rib, ip, 8, 8, RTE_DIM(bytes), bytes);
+	for (i = 0; i < RTE_DIM(bytes); i++) {
+		depth = 8 + 8 * i;
+		RTE_TEST_ASSERT(bytes[i].len == all[depth].len &&
+			bytes[i].route == all[depth].route &&
+			(bytes[i].len < 0 || bytes[i].rep == all[depth].rep),
+			"prefix of %u bits: differs with a step of 8\n", depth);
+	}
+	return TEST_SUCCESS;
+}
+
+static int32_t
+below_paths_ok(struct rte_rib *rib)
+{
+	static const uint32_t ips[] = {
+		RTE_IPV4(10, 1, 2, 129), RTE_IPV4(10, 1, 2, 1),
+		RTE_IPV4(10, 1, 130, 7), RTE_IPV4(10, 1, 64, 0),
+		RTE_IPV4(10, 2, 0, 0), RTE_IPV4(11, 0, 0, 0), 0,
+	};
+	unsigned int i;
+
+	for (i = 0; i < RTE_DIM(ips); i++)
+		RTE_TEST_ASSERT(below_path_ok(rib, ips[i]) == TEST_SUCCESS,
+			"address %u\n", i);
+	return TEST_SUCCESS;
+}
+
+/*
+ * The common prefix of the routes strictly longer than a prefix, within it:
+ * the depth of a single route, of a route above others, of a branch.
+ */
+static int32_t
+test_get_below(void)
+{
+	struct rte_rib_conf config = { .max_nodes = MAX_RULES };
+	struct rte_rib *rib;
+	uint32_t rep;
+
+	rib = rte_rib_create(__func__, SOCKET_ID_ANY, &config);
+	RTE_TEST_ASSERT(rib != NULL, "Failed to create RIB\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 0, 0, 0), 8, &rep) == -1,
+		"empty RIB\n");
+
+	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 0, 0), 16) != NULL, "insert\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 0, 0, 0), 8, &rep) == 16 &&
+		rep == RTE_IPV4(10, 1, 0, 0), "one route below\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 0, 0), 16, NULL) == -1,
+		"the route itself is not strictly longer\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 2, 0, 0), 16, NULL) == -1,
+		"no route within another prefix\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(11, 0, 0, 0), 8, NULL) == -1,
+		"no route within another prefix\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, 0, 0, NULL) == 16, "whole space\n");
+	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "one route\n");
+
+	/* a /24 below the /16: they share 16 bits */
+	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 2, 0), 24) != NULL, "insert\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 0, 0, 0), 8, NULL) == 16,
+		"route above another\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 0, 0), 16, &rep) == 24 &&
+		rep == RTE_IPV4(10, 1, 2, 0), "one route below a route\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 0, 0), 12, NULL) == 16,
+		"routes below a shorter prefix\n");
+
+	/* a /24 that differs in bit 17: two routes on both sides below the /16 */
+	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 130, 0), 24) != NULL, "insert\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 0, 0), 16, NULL) == 16,
+		"routes on both sides\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 128, 0), 17, &rep) == 24 &&
+		rep == RTE_IPV4(10, 1, 130, 0), "one side only\n");
+	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 1, 2, 128), 25) != NULL, "insert\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 2, 0), 24, NULL) == 25,
+		"one bit longer\n");
+	RTE_TEST_ASSERT(rte_rib_insert(rib, RTE_IPV4(10, 0, 0, 0), 8) != NULL, "insert\n");
+	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "routes above others\n");
+	rte_rib_remove(rib, RTE_IPV4(10, 0, 0, 0), 8);
+
+	/* without the /16, a branch node sits at 16 bits */
+	rte_rib_remove(rib, RTE_IPV4(10, 1, 0, 0), 16);
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 0, 0), 16, NULL) == 16,
+		"branch at the prefix\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 0, 0, 0), 8, NULL) == 16,
+		"branch below the prefix\n");
+	RTE_TEST_ASSERT(rte_rib_get_below(rib, RTE_IPV4(10, 1, 2, 128), 32, NULL) == -1,
+		"nothing below a host\n");
+	RTE_TEST_ASSERT(below_paths_ok(rib) == TEST_SUCCESS, "branch\n");
+
+	rte_rib_free(rib);
+	return TEST_SUCCESS;
+}
+
 static struct unit_test_suite rib_tests = {
 	.suite_name = "rib autotest",
 	.setup = NULL,
@@ -334,6 +452,7 @@ static struct unit_test_suite rib_tests = {
 		TEST_CASE(test_get_fn),
 		TEST_CASE(test_basic),
 		TEST_CASE(test_tree_traversal),
+		TEST_CASE(test_get_below),
 		TEST_CASES_END()
 	}
 };

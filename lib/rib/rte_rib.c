@@ -17,6 +17,8 @@
 
 #include <rte_rib.h>
 
+#include "rib_internal.h"
+
 #include "rib_log.h"
 
 RTE_LOG_REGISTER_DEFAULT(rib_logtype, INFO);
@@ -152,6 +154,71 @@ __rib_lookup_exact(struct rte_rib *rib, uint32_t ip, uint8_t depth)
 		cur = get_nxt_node(cur, ip);
 	}
 	return NULL;
+}
+
+/* The top of the nodes within ip/depth, searched from the node cur down. */
+static struct rte_rib_node *
+below_top(struct rte_rib_node *cur, uint32_t ip, uint8_t depth)
+{
+	while (cur != NULL && cur->depth < depth) {
+		if (!is_covered(ip, cur->ip, cur->depth))
+			return NULL;
+		cur = get_nxt_node(cur, ip);
+	}
+	if (cur == NULL || !is_covered(ip, cur->ip, depth))
+		return NULL;
+	return cur;
+}
+
+/* The answer of rte_rib_get_below() from the top of the nodes within ip/depth. */
+static int
+below_len(const struct rte_rib_node *cur, uint8_t depth, uint32_t *rep)
+{
+	const struct rte_rib_node *below = cur;
+
+	if (cur->depth == depth) {
+		/* routes on both sides of the next bit share depth bits only */
+		if (cur->left != NULL && cur->right != NULL) {
+			if (rep != NULL)
+				*rep = cur->left->ip;
+			return depth;
+		}
+		below = cur->left != NULL ? cur->left : cur->right;
+		if (below == NULL)
+			return -1;
+	}
+	/* the routes below a node all extend its prefix */
+	if (rep != NULL)
+		*rep = below->ip;
+	return below->depth;
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_rib_get_below)
+int
+rte_rib_get_below(const struct rte_rib *rib, uint32_t ip, uint8_t depth,
+	uint32_t *rep)
+{
+	const struct rte_rib_node *cur = below_top(rib->tree, ip, depth);
+
+	return cur != NULL ? below_len(cur, depth, rep) : -1;
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_rib_get_below_path)
+void
+rte_rib_get_below_path(const struct rte_rib *rib, uint32_t ip, uint8_t depth,
+	uint8_t step, unsigned int n, struct rte_rib_below *below)
+{
+	struct rte_rib_node *cur = rib->tree;
+	unsigned int i;
+
+	/* the top of the nodes within a prefix is at or below the previous one */
+	for (i = 0; i < n; i++, depth += step) {
+		cur = below_top(cur, ip, depth);
+		below[i].route = cur != NULL && cur->depth == depth &&
+			is_valid_node(cur);
+		below[i].len = cur != NULL ?
+			below_len(cur, depth, &below[i].rep) : -1;
+	}
 }
 
 RTE_EXPORT_SYMBOL(rte_rib_lookup_exact)
