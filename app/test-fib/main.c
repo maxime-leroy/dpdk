@@ -17,6 +17,7 @@
 #include <rte_fib.h>
 #include <rte_fib6.h>
 #include <rte_fib_pctrie.h>
+#include <rte_fib_pool.h>
 
 #ifndef LINE_MAX
 /* On Linux this constant is defined in limits.h, but not on Windows */
@@ -90,6 +91,7 @@ static struct {
 	uint8_t		lookup_fn;
 	uint8_t		root_bits;
 	uint32_t	pctrie_mb;
+	uint32_t	nb_fibs;
 } config = {
 	.routes_file = NULL,
 	.lookup_ips_file = NULL,
@@ -98,6 +100,7 @@ static struct {
 	.nb_lookup_ips_rnd = 0,
 	.nb_routes_per_depth = {0},
 	.flags = FIB_V4_DIR_TYPE,
+	.nb_fibs = 1,
 	.tbl8 = DEFAULT_LPM_TBL8,
 	.ent_sz = 4,
 	.rnd_lookup_ips_ratio = 0,
@@ -646,6 +649,8 @@ print_usage(void)
 		"[-e <entry size (valid only for dir and trie fib types): "
 		"1/2/4/8 (default 4)>]\n"
 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
+		"[-G <number of FIBs filled with the routes and looked up as "
+		"a group, pctrie fib type only (default 1)>]\n"
 		"[-k <root bits for pctrie FIBs: 8/16/24 "
 		"(default 24)>]\n"
 		"[-p <most memory of the pctrie nodes in MB "
@@ -689,6 +694,12 @@ check_config(void)
 		printf("-e 1 is valid only for ipv4\n");
 		return -1;
 	}
+
+	if ((config.nb_fibs > 1) && ((config.flags & CMP_FLAG) ||
+			((config.flags & FIB_TYPE_MASK) != FIB_PCTRIE_TYPE))) {
+		printf("-G is only valid for the pctrie fib type, without -c\n");
+		return -1;
+	}
 	return 0;
 }
 
@@ -698,7 +709,7 @@ parse_opts(int argc, char **argv)
 	int opt;
 	char *endptr;
 
-	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:k:p:w:u:sv:")) !=
+	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:G:k:p:w:u:sv:")) !=
 			-1) {
 		switch (opt) {
 		case 'f':
@@ -793,6 +804,16 @@ parse_opts(int argc, char **argv)
 				rte_exit(-EINVAL, "Invalid option -g\n");
 			}
 			break;
+		case 'G':
+			errno = 0;
+			config.nb_fibs = strtoul(optarg, &endptr, 10);
+			if ((errno != 0) || (*endptr != '\0') ||
+					(config.nb_fibs == 0) ||
+					(config.nb_fibs > UINT16_MAX)) {
+				print_usage();
+				rte_exit(-EINVAL, "Invalid option -G\n");
+			}
+			break;
 		case 'k':
 			errno = 0;
 			config.root_bits = strtoul(optarg, &endptr, 10);
@@ -862,6 +883,256 @@ print_depth_err(void)
 		"-d 0:0 option or remove /0 prefix from routes file\n");
 }
 
+/*
+ * The FIBs of a group share one pool, limited by -p if any. Each FIB is
+ * filled with the routes, the next hops being shifted by the FIB number,
+ * and every address is looked up in a FIB picked at random: with one
+ * lookup across the group per burst, then with one lookup call per address,
+ * which is what an application does without a lookup across FIBs.
+ */
+struct group_run {
+	struct rte_fib_pool *pool;
+	uint16_t *fib_ids;
+	void **dps;
+	uint64_t max_nh;
+};
+
+static int
+group_run_init(struct group_run *g, struct rte_fib_pctrie_conf *pctrie_conf)
+{
+	struct rte_fib_pool_conf pool_conf = {
+		.type = RTE_FIB_POOL_PCTRIE,
+		.max_size = pctrie_conf->max_size,
+	};
+
+	g->pool = rte_fib_pool_create("test_group", -1, &pool_conf);
+	g->fib_ids = rte_malloc(NULL, sizeof(*g->fib_ids) * config.nb_lookup_ips, 0);
+	g->dps = rte_malloc(NULL, sizeof(*g->dps) * config.nb_lookup_ips, 0);
+	if ((g->pool == NULL) || (g->fib_ids == NULL) || (g->dps == NULL)) {
+		printf("Can not alloc the FIB group tables\n");
+		return -ENOMEM;
+	}
+	pctrie_conf->max_size = 0;
+	pctrie_conf->pool = g->pool;
+	g->max_nh = get_max_nh(rte_ctz32(config.ent_sz));
+	return 0;
+}
+
+static void
+group_run_free(struct group_run *g)
+{
+	rte_free(g->dps);
+	rte_free(g->fib_ids);
+	rte_fib_pool_free(g->pool);
+}
+
+static int
+run_v4_group(struct rte_fib_conf *conf, struct rte_fib_pctrie_conf *pctrie_conf)
+{
+	struct rte_fib_group_conf grp_conf = {
+		.type = conf->type,
+		.flags = conf->flags,
+		.pctrie.root_bits = pctrie_conf->root_bits,
+	};
+	struct rt_rule_4 *rt = (struct rt_rule_4 *)config.rt;
+	uint32_t *tbl4 = config.lookup_tbl;
+	uint64_t fib_nh[BURST_SZ], nh;
+	char name[RTE_FIB_NAMESIZE];
+	struct rte_fib_group *grp;
+	struct rte_fib **fibs;
+	struct group_run g;
+	uint64_t start, acc;
+	uint32_t i, j, n;
+	int ret;
+
+	ret = group_run_init(&g, pctrie_conf);
+	if (ret != 0)
+		return ret;
+	grp = rte_fib_group_create(&grp_conf);
+	fibs = rte_calloc(NULL, config.nb_fibs, sizeof(*fibs), 0);
+	if ((grp == NULL) || (fibs == NULL)) {
+		printf("Can not alloc FIB group, err %d\n", rte_errno);
+		return -ENOMEM;
+	}
+	pctrie_conf->group = grp;
+
+	start = rte_rdtsc_precise();
+	for (j = 0; j < config.nb_fibs; j++) {
+		snprintf(name, sizeof(name), "test_%u", j);
+		fibs[j] = rte_fib_create(name, -1, conf);
+		if (fibs[j] == NULL) {
+			printf("Can not alloc FIB, err %d\n", rte_errno);
+			return -rte_errno;
+		}
+		for (i = 0; i < config.nb_routes; i++) {
+			ret = rte_fib_add(fibs[j], rt[i].addr, rt[i].depth,
+				(rt[i].nh + j) & g.max_nh);
+			if (unlikely(ret != 0)) {
+				printf("Can not add a route to FIB, err %d\n",
+					ret);
+				return -ret;
+			}
+		}
+	}
+	printf("AVG FIB add %"PRIu64"\n", (rte_rdtsc_precise() - start) /
+		((uint64_t)config.nb_fibs * config.nb_routes));
+
+	for (i = 0; i < config.nb_lookup_ips; i++) {
+		g.fib_ids[i] = rte_rand() % config.nb_fibs;
+		g.dps[i] = rte_fib_get_dp(fibs[g.fib_ids[i]]);
+	}
+
+	acc = 0;
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		start = rte_rdtsc_precise();
+		ret = rte_fib_group_lookup_bulk(grp, g.dps + i, tbl4 + i,
+			fib_nh, n);
+		acc += rte_rdtsc_precise() - start;
+		if (ret != 0) {
+			printf("FIB lookup fails, err %d\n", ret);
+			return -ret;
+		}
+	}
+	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
+
+	acc = 0;
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		start = rte_rdtsc_precise();
+		for (j = 0; j < n; j++)
+			rte_fib_lookup_bulk(fibs[g.fib_ids[i + j]],
+				tbl4 + i + j, &fib_nh[j], 1);
+		acc += rte_rdtsc_precise() - start;
+	}
+	printf("AVG FIB lookup, one call per address %.1f\n",
+		(double)acc / (double)i);
+
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		rte_fib_group_lookup_bulk(grp, g.dps + i, tbl4 + i, fib_nh, n);
+		for (j = 0; j < n; j++) {
+			rte_fib_lookup_bulk(fibs[g.fib_ids[i + j]],
+				tbl4 + i + j, &nh, 1);
+			if (nh != fib_nh[j]) {
+				printf("FAIL\n");
+				return -1;
+			}
+		}
+	}
+	printf("FIB group and single FIB lookups return same values\n");
+
+	for (j = 0; j < config.nb_fibs; j++)
+		rte_fib_free(fibs[j]);
+	rte_fib_group_free(grp);
+	rte_free(fibs);
+	group_run_free(&g);
+	return 0;
+}
+
+static int
+run_v6_group(struct rte_fib6_conf *conf, struct rte_fib_pctrie_conf *pctrie_conf)
+{
+	struct rte_fib6_group_conf grp_conf = {
+		.type = conf->type,
+		.pctrie.root_bits = pctrie_conf->root_bits,
+	};
+	struct rt_rule_6 *rt = (struct rt_rule_6 *)config.rt;
+	struct rte_ipv6_addr *tbl6 = config.lookup_tbl;
+	uint64_t fib_nh[BURST_SZ], nh;
+	char name[RTE_FIB6_NAMESIZE];
+	struct rte_fib6_group *grp;
+	struct rte_fib6 **fibs;
+	struct group_run g;
+	uint64_t start, acc;
+	uint32_t i, j, n;
+	int ret;
+
+	ret = group_run_init(&g, pctrie_conf);
+	if (ret != 0)
+		return ret;
+	grp = rte_fib6_group_create(&grp_conf);
+	fibs = rte_calloc(NULL, config.nb_fibs, sizeof(*fibs), 0);
+	if ((grp == NULL) || (fibs == NULL)) {
+		printf("Can not alloc FIB group, err %d\n", rte_errno);
+		return -ENOMEM;
+	}
+	pctrie_conf->group6 = grp;
+
+	start = rte_rdtsc_precise();
+	for (j = 0; j < config.nb_fibs; j++) {
+		snprintf(name, sizeof(name), "test_%u", j);
+		fibs[j] = rte_fib6_create(name, -1, conf);
+		if (fibs[j] == NULL) {
+			printf("Can not alloc FIB, err %d\n", rte_errno);
+			return -rte_errno;
+		}
+		for (i = 0; i < config.nb_routes; i++) {
+			ret = rte_fib6_add(fibs[j], &rt[i].addr, rt[i].depth,
+				(rt[i].nh + j) & g.max_nh);
+			if (unlikely(ret != 0)) {
+				printf("Can not add a route to FIB, err %d\n",
+					ret);
+				return -ret;
+			}
+		}
+	}
+	printf("AVG FIB add %"PRIu64"\n", (rte_rdtsc_precise() - start) /
+		((uint64_t)config.nb_fibs * config.nb_routes));
+
+	for (i = 0; i < config.nb_lookup_ips; i++) {
+		g.fib_ids[i] = rte_rand() % config.nb_fibs;
+		g.dps[i] = rte_fib6_get_dp(fibs[g.fib_ids[i]]);
+	}
+
+	acc = 0;
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		start = rte_rdtsc_precise();
+		ret = rte_fib6_group_lookup_bulk(grp, g.dps + i, tbl6 + i,
+			fib_nh, n);
+		acc += rte_rdtsc_precise() - start;
+		if (ret != 0) {
+			printf("FIB lookup fails, err %d\n", ret);
+			return -ret;
+		}
+	}
+	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
+
+	acc = 0;
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		start = rte_rdtsc_precise();
+		for (j = 0; j < n; j++)
+			rte_fib6_lookup_bulk(fibs[g.fib_ids[i + j]],
+				tbl6 + i + j, &fib_nh[j], 1);
+		acc += rte_rdtsc_precise() - start;
+	}
+	printf("AVG FIB lookup, one call per address %.1f\n",
+		(double)acc / (double)i);
+
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.nb_lookup_ips - i, (uint32_t)BURST_SZ);
+		rte_fib6_group_lookup_bulk(grp, g.dps + i, tbl6 + i, fib_nh, n);
+		for (j = 0; j < n; j++) {
+			rte_fib6_lookup_bulk(fibs[g.fib_ids[i + j]],
+				tbl6 + i + j, &nh, 1);
+			if (nh != fib_nh[j]) {
+				printf("FAIL\n");
+				return -1;
+			}
+		}
+	}
+	printf("FIB group and single FIB lookups return same values\n");
+
+	for (j = 0; j < config.nb_fibs; j++)
+		rte_fib6_free(fibs[j]);
+	rte_fib6_group_free(grp);
+	rte_free(fibs);
+	group_run_free(&g);
+	return 0;
+}
+
 static int
 run_v4(void)
 {
@@ -903,6 +1174,9 @@ run_v4(void)
 		get_pctrie_conf(&pctrie_conf);
 		conf.pctrie.conf = &pctrie_conf;
 	}
+
+	if (config.nb_fibs > 1)
+		return run_v4_group(&conf, &pctrie_conf);
 
 	fib = rte_fib_create("test", -1, &conf);
 	if (fib == NULL) {
@@ -1110,6 +1384,9 @@ run_v6(void)
 		get_pctrie_conf(&pctrie_conf);
 		conf.pctrie.conf = &pctrie_conf;
 	}
+
+	if (config.nb_fibs > 1)
+		return run_v6_group(&conf, &pctrie_conf);
 
 	fib = rte_fib6_create("test", -1, &conf);
 	if (fib == NULL) {
