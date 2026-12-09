@@ -790,6 +790,272 @@ test_random_ipv6(void)
 }
 
 /* A short run of the same, for the fast tests. */
+/* A FIB of a group, of either family: grp is the group of its family. */
+static int
+tfib_create_grouped(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
+		    unsigned int flags, void *grp)
+{
+	struct rte_fib_pctrie_conf pconf = { .root_bits = root_bits };
+
+	f->v6 = v6;
+	f->key_len = v6 ? 16 : 4;
+	if (!v6) {
+		struct rte_fib_conf conf = {
+			.type = RTE_FIB_PCTRIE,
+			.default_nh = DEF_NH,
+			.max_routes = 1 << 16,
+			.pctrie.conf = &pconf,
+			.flags = flags,
+		};
+
+		pconf.group = grp;
+		f->fib = rte_fib_create(name, SOCKET_ID_ANY, &conf);
+		f->dp = rte_fib_get_dp(f->fib);
+	} else {
+		struct rte_fib6_conf conf = {
+			.type = RTE_FIB6_PCTRIE,
+			.default_nh = DEF_NH,
+			.max_routes = 1 << 16,
+			.pctrie.conf = &pconf,
+		};
+
+		pconf.group6 = grp;
+		f->fib = rte_fib6_create(name, SOCKET_ID_ANY, &conf);
+		f->dp = rte_fib6_get_dp(f->fib);
+	}
+	return f->fib != NULL ? 0 : -rte_errno;
+}
+
+static void *
+group_create(bool v6, uint8_t root_bits, unsigned int flags)
+{
+	struct rte_fib_group_conf conf = {
+		.type = RTE_FIB_PCTRIE,
+		.flags = flags,
+		.pctrie.root_bits = root_bits,
+	};
+	struct rte_fib6_group_conf conf6 = {
+		.type = RTE_FIB6_PCTRIE,
+		.pctrie.root_bits = root_bits,
+	};
+
+	if (!v6)
+		return rte_fib_group_create(&conf);
+	return rte_fib6_group_create(&conf6);
+}
+
+static void
+group_free(bool v6, void *grp)
+{
+	if (!v6)
+		rte_fib_group_free(grp);
+	else
+		rte_fib6_group_free(grp);
+}
+
+#define GROUP_FIBS	5
+#define GROUP_ROUTES	64
+#define GROUP_IPS	150
+
+/*
+ * The FIBs of a group hold different routes. Addresses drawn each with a FIB
+ * of its own get, from one lookup across the group, the next hops that the
+ * lookups in each FIB return, whatever the number of addresses of the call.
+ */
+static int
+group_lookups(bool v6, uint8_t root_bits, unsigned int flags)
+{
+	static const uint8_t alphabet[] = { 0, 1, 2, 128, 255 };
+	static struct route routes[GROUP_FIBS][GROUP_ROUTES];
+	static struct rte_ipv6_addr ips6[GROUP_IPS];
+	static uint32_t ips4[GROUP_IPS];
+	uint64_t one[GROUP_IPS], all[GROUP_IPS];
+	const unsigned int key_len = v6 ? 16 : 4;
+	struct tfib f[GROUP_FIBS];
+	void *dps[GROUP_IPS];
+	unsigned int i, j, b, n, differ = 0;
+	uint8_t a[KEY_MAX];
+	char name[32];
+	void *grp;
+
+	grp = group_create(v6, root_bits, flags);
+	TEST_ASSERT_NOT_NULL(grp, "group create failed");
+	for (j = 0; j < GROUP_FIBS; j++) {
+		snprintf(name, sizeof(name), "pctrie_grp%u", j);
+		TEST_ASSERT_SUCCESS(tfib_create_grouped(&f[j], name, v6, root_bits,
+			flags, grp), "FIB create failed");
+		gen_routes(routes[j], GROUP_ROUTES, key_len);
+		for (i = 0; i < GROUP_ROUTES; i++) {
+			/* next hops that tell the FIBs apart */
+			routes[j][i].nh += 10 * j;
+			routes[j][i].in = true;
+			TEST_ASSERT_SUCCESS(tfib_add_route(&f[j], &routes[j][i]),
+				"add failed");
+		}
+	}
+	/* the group lives until its last FIB is freed */
+	group_free(v6, grp);
+
+	for (i = 0; i < GROUP_IPS; i++) {
+		j = rnd() % GROUP_FIBS;
+		memset(a, 0, sizeof(a));
+		if (i % 3 != 0) {
+			/* next to a route of its FIB */
+			memcpy(a, routes[j][rnd() % GROUP_ROUTES].k, key_len);
+			a[key_len - 1] ^= rnd() & 1;
+		} else {
+			for (b = 0; b < key_len; b++)
+				a[b] = alphabet[rnd() % RTE_DIM(alphabet)];
+		}
+		dps[i] = f[j].dp;
+		if (!v6) {
+			/* in the byte order the FIBs are created for */
+			ips4[i] = to_ip4(a);
+			if ((flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0)
+				ips4[i] = rte_cpu_to_be_32(ips4[i]);
+			rte_fib_lookup_bulk(f[j].fib, &ips4[i], &one[i], 1);
+		} else {
+			memcpy(ips6[i].a, a, sizeof(ips6[i].a));
+			rte_fib6_lookup_bulk(f[j].fib, &ips6[i], &one[i], 1);
+		}
+		TEST_ASSERT_EQUAL(one[i], longest(routes[j], GROUP_ROUTES, a, DEF_NH),
+			"lookup %u differs from the longest match", i);
+		differ += one[i] != DEF_NH;
+	}
+	TEST_ASSERT(differ > GROUP_IPS / 4, "%u lookups match a route", differ);
+
+	for (n = 1; n <= GROUP_IPS; n = n < 40 ? n + 1 : n + 37) {
+		memset(all, 0xff, sizeof(all));
+		if (!v6)
+			TEST_ASSERT_SUCCESS(rte_fib_group_lookup_bulk(grp, dps, ips4,
+				all, n), "group lookup failed");
+		else
+			TEST_ASSERT_SUCCESS(rte_fib6_group_lookup_bulk(grp, dps, ips6,
+				all, n), "group lookup failed");
+		for (i = 0; i < n; i++)
+			TEST_ASSERT_EQUAL(all[i], one[i], "lookup %u of %u: next hop %"
+				PRIu64 " from the group, %" PRIu64 " from its FIB",
+				i, n, all[i], one[i]);
+		if (n < GROUP_IPS)
+			TEST_ASSERT_EQUAL(all[n], UINT64_MAX,
+				"next hop written past the %u asked", n);
+	}
+
+	for (j = 0; j < GROUP_FIBS; j++)
+		tfib_free(&f[j]);
+	return TEST_SUCCESS;
+}
+
+static int
+test_group_lookup(void)
+{
+	static const uint8_t bits[] = { 8, 16, 24 };
+	unsigned int i;
+
+	rng = 0x2545f4914f6cdd1dULL;
+	for (i = 0; i < RTE_DIM(bits); i++) {
+		TEST_ASSERT_SUCCESS(group_lookups(false, bits[i], 0),
+			"IPv4, root of %u bits", bits[i]);
+		TEST_ASSERT_SUCCESS(group_lookups(false, bits[i],
+			RTE_FIB_F_LOOKUP_NETWORK_ORDER),
+			"IPv4 in network order, root of %u bits", bits[i]);
+		TEST_ASSERT_SUCCESS(group_lookups(true, bits[i], 0),
+			"IPv6, root of %u bits", bits[i]);
+	}
+	return TEST_SUCCESS;
+}
+
+/* A group refuses what its lookup cannot read like its other FIBs. */
+static int
+test_group_invalid(void)
+{
+	struct rte_fib_group_conf conf = { .type = RTE_FIB_PCTRIE };
+	struct rte_fib6_group_conf conf6 = { .type = RTE_FIB6_PCTRIE };
+	struct rte_fib6_group *grp6;
+	struct rte_fib_group *grp;
+	struct tfib f, g;
+
+	TEST_ASSERT_NULL(rte_fib_group_create(NULL), "group without configuration");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf.pctrie.root_bits = 12;
+	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "root of 12 bits");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf.pctrie.root_bits = 0;
+	conf.flags = ~RTE_FIB_ALLOWED_FLAGS;
+	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "unknown flags");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf.flags = 0;
+	conf.type = RTE_FIB_DIR24_8;
+	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "group of DIR24_8 FIBs");
+	TEST_ASSERT_EQUAL(rte_errno, ENOTSUP, "rte_errno %d", rte_errno);
+	conf.type = RTE_FIB_PCTRIE + 1;
+	TEST_ASSERT_NULL(rte_fib_group_create(&conf), "unknown type");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf.type = RTE_FIB_PCTRIE;
+
+	TEST_ASSERT_NULL(rte_fib6_group_create(NULL), "group without configuration");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf6.type = RTE_FIB6_TRIE;
+	TEST_ASSERT_NULL(rte_fib6_group_create(&conf6), "group of TRIE FIBs");
+	TEST_ASSERT_EQUAL(rte_errno, ENOTSUP, "rte_errno %d", rte_errno);
+	conf6.type = RTE_FIB6_PCTRIE;
+	conf6.pctrie.root_bits = 12;
+	TEST_ASSERT_NULL(rte_fib6_group_create(&conf6), "root of 12 bits");
+	TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	conf6.pctrie.root_bits = 0;
+	rte_fib_group_free(NULL);
+	rte_fib6_group_free(NULL);
+
+	/* the default root size: 24 bits */
+	grp = rte_fib_group_create(&conf);
+	TEST_ASSERT_NOT_NULL(grp, "group create failed");
+	grp6 = rte_fib6_group_create(&conf6);
+	TEST_ASSERT_NOT_NULL(grp6, "group create failed");
+
+	TEST_ASSERT_SUCCESS(tfib_create_grouped(&f, "pctrie_gi", false, 0, 0, grp),
+		"FIB with the default root");
+	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", false, 16, 0, grp),
+		-EINVAL, "FIB of another root size in the group");
+	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", false, 24,
+		RTE_FIB_F_LOOKUP_NETWORK_ORDER, grp), -EINVAL,
+		"FIB of another byte order in the group");
+	tfib_free(&f);
+
+	TEST_ASSERT_SUCCESS(tfib_create_grouped(&f, "pctrie_gi", true, 24, 0, grp6),
+		"FIB with the default root");
+	TEST_ASSERT_EQUAL(tfib_create_grouped(&g, "pctrie_gj", true, 16, 0, grp6),
+		-EINVAL, "FIB of another root size in the group");
+	tfib_free(&f);
+
+	/* a FIB of one family takes no group of the other */
+	{
+		struct rte_fib_pctrie_conf pconf = { .group6 = grp6 };
+		struct rte_fib_conf c = {
+			.type = RTE_FIB_PCTRIE,
+			.max_routes = 16,
+			.pctrie.conf = &pconf,
+		};
+		struct rte_fib6_conf c6 = {
+			.type = RTE_FIB6_PCTRIE,
+			.max_routes = 16,
+			.pctrie.conf = &pconf,
+		};
+
+		TEST_ASSERT_NULL(rte_fib_create("pctrie_gk", SOCKET_ID_ANY, &c),
+			"IPv4 FIB in an IPv6 group");
+		TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+		pconf.group6 = NULL;
+		pconf.group = grp;
+		TEST_ASSERT_NULL(rte_fib6_create("pctrie_gk", SOCKET_ID_ANY, &c6),
+			"IPv6 FIB in an IPv4 group");
+		TEST_ASSERT_EQUAL(rte_errno, EINVAL, "rte_errno %d", rte_errno);
+	}
+
+	rte_fib_group_free(grp);
+	rte_fib6_group_free(grp6);
+	return TEST_SUCCESS;
+}
+
 static int
 test_random_quick(void)
 {
@@ -2832,6 +3098,8 @@ static struct unit_test_suite fib_pctrie_tests = {
 		TEST_CASE(test_hide_many),
 		TEST_CASE(test_hide_full_pool),
 		TEST_CASE(test_hide_reader),
+		TEST_CASE(test_group_lookup),
+		TEST_CASE(test_group_invalid),
 		TEST_CASE(test_random_quick),
 		TEST_CASES_END()
 	}

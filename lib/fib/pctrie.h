@@ -167,6 +167,14 @@ struct pctrie_tbl {
 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
 };
 
+static inline uint8_t
+pctrie_root_bits(const void *dp)
+{
+	const struct pctrie_tbl *t = dp;
+
+	return t->root_bits;
+}
+
 /* The first 8 and last 8 bytes of a key, as they are in memory. */
 static inline void
 pctrie_key_words(const uint8_t *key, uint64_t w[2])
@@ -267,6 +275,26 @@ pctrie_lookup_bulk4_be(void *dp, const uint32_t *ips, uint64_t *next_hops,
 void
 pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
 		    uint64_t *next_hops, const unsigned int n);
+
+/*
+ * Lookups across tables of the same root size: the address i is looked up in
+ * the table dps[i].
+ */
+typedef void (*pctrie_group_lookup4_t)(void * const *dps, const uint32_t *ips,
+				       uint64_t *next_hops,
+				       const unsigned int n);
+
+typedef void (*pctrie_group_lookup6_t)(void * const *dps,
+				       const struct rte_ipv6_addr *ips,
+				       uint64_t *next_hops,
+				       const unsigned int n);
+
+/* The lookup across tables of root_bits root bits, NULL when there is none. */
+pctrie_group_lookup4_t
+pctrie_group_lookup4(uint8_t root_bits, bool be);
+
+pctrie_group_lookup6_t
+pctrie_group_lookup6(uint8_t root_bits);
 
 struct rte_fib;
 struct rte_fib6;

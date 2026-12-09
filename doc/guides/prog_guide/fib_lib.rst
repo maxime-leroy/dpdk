@@ -223,6 +223,26 @@ Without an RCU QSBR variable on its pool, a node removed by an update
 is free again before the update returns, and may be reused or given back:
 no lookup may run on the FIB while it is updated.
 
+A burst may carry packets of several VRFs.
+An application that keeps one FIB per VRF can gather its FIBs in a group
+created by ``rte_fib_group_create()`` or ``rte_fib6_group_create()``.
+A FIB joins a group when it is created, through the ``group``
+or ``group6`` field of ``struct rte_fib_pctrie_conf``:
+it must have the root size of the group and, for IPv4, its flags.
+``rte_fib_group_lookup_bulk()`` and ``rte_fib6_group_lookup_bulk()``
+then look up each address in its own FIB with one call,
+given one dataplane pointer per address
+(``rte_fib_get_dp()`` or ``rte_fib6_get_dp()``).
+The root array sits at a fixed place of the dataplane structure,
+so the root entry of an address is the first read,
+as in a lookup in a single FIB.
+The FIBs of a group stay independent: each one is created, sized and freed
+on its own, and may use a pool of its own or a shared one.
+The application must stop passing the dataplane pointer of a FIB
+before freeing it, as for its other RCU protected structures.
+A group is released by ``rte_fib_group_free()``
+or ``rte_fib6_group_free()``, and lives until its last FIB is freed.
+
 
 Use cases
 ---------

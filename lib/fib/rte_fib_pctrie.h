@@ -33,6 +33,8 @@ extern "C" {
 #define RTE_FIB_PCTRIE_MIN_SIZE (128 * 1024)
 
 struct rte_fib_pool;
+struct rte_fib_group;
+struct rte_fib6_group;
 
 /**
  * @warning
@@ -62,6 +64,18 @@ struct rte_fib_pctrie_conf {
 	 * for a pool private to the FIB.
 	 */
 	struct rte_fib_pool *pool;
+	/**
+	 * Group that an IPv4 FIB joins when it is created, or NULL, see
+	 * rte_fib_group_create(). The FIB must have the flags and the root
+	 * size of the group. Must be NULL for an IPv6 FIB.
+	 */
+	struct rte_fib_group *group;
+	/**
+	 * Group that an IPv6 FIB joins when it is created, or NULL, see
+	 * rte_fib6_group_create(). The FIB must have the root size of the
+	 * group. Must be NULL for an IPv4 FIB.
+	 */
+	struct rte_fib6_group *group6;
 };
 
 #ifdef __cplusplus

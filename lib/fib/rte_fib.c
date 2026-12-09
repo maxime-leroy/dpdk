@@ -16,6 +16,7 @@
 
 #include <rte_rib.h>
 #include <rte_fib.h>
+#include <rte_fib_pctrie.h>
 
 #include "dir24_8.h"
 #include "pctrie.h"
@@ -47,6 +48,15 @@ struct rte_fib {
 	rte_fib_lookup_fn_t	lookup;	/**< FIB lookup function */
 	rte_fib_modify_fn_t	modify; /**< modify FIB datastructure */
 	uint64_t		def_nh;
+	struct rte_fib_group	*group;	/**< group the FIB belongs to */
+};
+
+struct rte_fib_group {
+	pctrie_group_lookup4_t	lookup;	/**< lookup, one FIB per IP */
+	enum rte_fib_type	type;	/**< Type of the FIBs */
+	unsigned int		flags;	/**< Flags of the FIBs */
+	uint8_t			root_bits; /**< Root size of the FIBs */
+	uint32_t		refcnt;	/**< the creator, and one per FIB */
 };
 
 static void
@@ -118,6 +128,22 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
 			sizeof(uint32_t), conf->default_nh);
 		if (fib->dp == NULL)
 			return -rte_errno;
+		if (conf->pctrie.conf != NULL) {
+			struct rte_fib_group *grp = conf->pctrie.conf->group;
+
+			/* the lookup of a group reads all its FIBs alike */
+			if (conf->pctrie.conf->group6 != NULL || (grp != NULL &&
+					(grp->type != fib->type ||
+					grp->flags != fib->flags ||
+					grp->root_bits != pctrie_root_bits(fib->dp)))) {
+				pctrie_free(fib->dp);
+				return -EINVAL;
+			}
+			if (grp != NULL) {
+				fib->group = grp;
+				grp->refcnt++;
+			}
+		}
 		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
 			pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
 		fib->modify = pctrie4_modify;
@@ -157,6 +183,73 @@ rte_fib_lookup_bulk(struct rte_fib *fib, uint32_t *ips,
 		(next_hops == NULL) || (fib->lookup == NULL)), -EINVAL);
 
 	fib->lookup(fib->dp, ips, next_hops, n);
+	return 0;
+}
+
+static void
+fib_group_unref(struct rte_fib_group *grp)
+{
+	if (--grp->refcnt == 0)
+		rte_free(grp);
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_create, 27.03)
+struct rte_fib_group *
+rte_fib_group_create(const struct rte_fib_group_conf *conf)
+{
+	pctrie_group_lookup4_t lookup;
+	struct rte_fib_group *grp;
+	uint8_t root_bits;
+
+	if (conf == NULL || conf->type > RTE_FIB_PCTRIE ||
+			(conf->flags & ~RTE_FIB_ALLOWED_FLAGS) != 0) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (conf->type != RTE_FIB_PCTRIE) {
+		rte_errno = ENOTSUP;
+		return NULL;
+	}
+	root_bits = conf->pctrie.root_bits != 0 ? conf->pctrie.root_bits :
+		PCTRIE_DEFAULT_ROOT_BITS;
+	lookup = pctrie_group_lookup4(root_bits,
+		(conf->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0);
+	if (lookup == NULL) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+
+	grp = rte_zmalloc("FIB_GROUP", sizeof(*grp), RTE_CACHE_LINE_SIZE);
+	if (grp == NULL) {
+		rte_errno = ENOMEM;
+		return NULL;
+	}
+	grp->lookup = lookup;
+	grp->type = conf->type;
+	grp->flags = conf->flags;
+	grp->root_bits = root_bits;
+	grp->refcnt = 1;
+	return grp;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_free, 27.03)
+void
+rte_fib_group_free(struct rte_fib_group *grp)
+{
+	if (grp == NULL)
+		return;
+	fib_group_unref(grp);
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_fib_group_lookup_bulk, 27.03)
+int
+rte_fib_group_lookup_bulk(struct rte_fib_group *grp, void * const *dps,
+			  const uint32_t *ips, uint64_t *next_hops, int n)
+{
+	FIB_RETURN_IF_TRUE(((grp == NULL) || (dps == NULL) || (ips == NULL) ||
+		(next_hops == NULL)), -EINVAL);
+
+	grp->lookup(dps, ips, next_hops, n);
 	return 0;
 }
 
@@ -325,6 +418,8 @@ rte_fib_free(struct rte_fib *fib)
 	rte_mcfg_tailq_write_unlock();
 
 	free_dataplane(fib);
+	if (fib->group != NULL)
+		fib_group_unref(fib->group);
 	rte_rib_free(fib->rib);
 	rte_free(fib);
 	rte_free(te);

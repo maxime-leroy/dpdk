@@ -28,6 +28,7 @@ extern "C" {
 #define RTE_FIB6_NAMESIZE	64
 
 struct rte_fib6;
+struct rte_fib6_group;
 struct rte_rib6;
 struct rte_fib_pctrie_conf;
 
@@ -198,6 +199,93 @@ rte_fib6_add(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
 int
 rte_fib6_delete(struct rte_fib6 *fib,
 	const struct rte_ipv6_addr *ip, uint8_t depth);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this structure may change without prior notice.
+ *
+ * FIB group configuration structure
+ */
+struct rte_fib6_group_conf {
+	/** Type of the FIBs of the group: only RTE_FIB6_PCTRIE is supported */
+	enum rte_fib6_type type;
+	union {
+		struct {
+			/**
+			 * Root size of the FIBs of the group: 8, 16 or 24,
+			 * or 0 for the default (24).
+			 */
+			uint8_t root_bits;
+		} pctrie;
+	};
+};
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Create a group of FIBs
+ *
+ * A group gathers FIBs of the same type and root size, so that
+ * IP addresses belonging to different FIBs can be looked up in one call.
+ * A FIB joins a group when it is created, through its configuration,
+ * and leaves it when it is freed.
+ *
+ * Creating and freeing a group and its FIBs must be serialized by the caller.
+ *
+ * @param conf
+ *   Group configuration
+ * @return
+ *   Handle to the group on success
+ *   NULL otherwise with rte_errno set to an appropriate values.
+ */
+__rte_experimental
+struct rte_fib6_group *
+rte_fib6_group_create(const struct rte_fib6_group_conf *conf);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Release a group of FIBs
+ *
+ * The group is freed once all its FIBs have been freed.
+ *
+ * @param grp
+ *   Group handle (NULL is allowed)
+ */
+__rte_experimental
+void
+rte_fib6_group_free(struct rte_fib6_group *grp);
+
+/**
+ * @warning
+ * @b EXPERIMENTAL: this API may change without prior notice.
+ *
+ * Lookup multiple IP addresses, each in its own FIB of a group
+ *
+ * @param grp
+ *   Group handle
+ * @param dps
+ *   Array of dataplane struct pointers returned by rte_fib6_get_dp(),
+ *   one per IP: ips[i] is looked up in the FIB owning dps[i].
+ *   All these FIBs must belong to grp.
+ * @param ips
+ *   Array of IPs to be looked up in the FIBs
+ * @param next_hops
+ *   Next hop of the most specific rule found for IP.
+ *   This is an array of eight byte values.
+ *   If the lookup for the given IP failed, then corresponding element would
+ *   contain default nexthop value configured for its FIB.
+ * @param n
+ *   Number of elements in dps, ips (and next_hops) arrays to lookup.
+ * @return
+ *   -EINVAL for incorrect arguments, otherwise 0
+ */
+__rte_experimental
+int
+rte_fib6_group_lookup_bulk(struct rte_fib6_group *grp, void * const *dps,
+			   const struct rte_ipv6_addr *ips, uint64_t *next_hops, int n);
 
 /**
  * Lookup multiple IP addresses in the FIB.

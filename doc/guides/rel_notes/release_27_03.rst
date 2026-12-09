@@ -71,6 +71,13 @@ New Features
   The nodes come from a pool that IPv4 and IPv6 FIBs can share,
   and that takes memory when nodes are needed and gives it back once unused.
 
+* **Added lookup across a group of FIBs to the FIB library.**
+
+  Added the ``rte_fib_group_*`` and ``rte_fib6_group_*`` API:
+  FIBs of type ``RTE_FIB_PCTRIE`` or ``RTE_FIB6_PCTRIE`` with the same root size
+  join a group, and one call looks up each address in its own FIB,
+  for bursts that carry packets of several VRFs.
+
 
 Removed Items
 -------------

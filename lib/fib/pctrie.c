@@ -1284,14 +1284,29 @@ key_from_ip4(uint8_t key[PCTRIE_KEY_MAX], uint32_t ip)
 	memcpy(key, &be, sizeof(be));
 }
 
-/* The IPv4 addresses that neither the root nor one group resolves. */
+/*
+ * The table of the lookup i: its own in a lookup across tables, where dps
+ * holds one table per address, or the only one.
+ */
+static inline const struct pctrie_tbl *
+lookup_tbl(const struct pctrie_tbl *t, void * const *dps, unsigned int i)
+{
+	return dps != NULL ? dps[i] : t;
+}
+
+/*
+ * The IPv4 addresses that neither the root nor one group resolves: b is the
+ * number of key bytes the root reads.
+ */
 static __rte_noinline uint64_t
-walk_ip4(const struct pctrie_tbl *t, uint64_t e, uint32_t ip)
+walk_ip4(uint64_t e, uint32_t ip, unsigned int b)
 {
 	uint8_t key[PCTRIE_KEY_MAX];
 
 	key_from_ip4(key, ip);
-	return pctrie_walk(t, e, key);
+	while (PCTRIE_TAG(e) != PCTRIE_T_LEAF)
+		e = pctrie_step(e, key, &b);
+	return PCTRIE_NH(e);
 }
 
 /*
@@ -1319,7 +1334,7 @@ static __rte_noinline void
 walk_one_ip4(const struct pctrie_tbl *t, uint64_t e, uint32_t ip,
 	     uint64_t *next_hop)
 {
-	*next_hop = walk_ip4(t, e, ip);
+	*next_hop = walk_ip4(e, ip, t->root_bytes);
 }
 
 /*
@@ -1337,13 +1352,16 @@ lookup_one4(const struct pctrie_tbl *t, uint32_t ip, uint64_t *next_hop)
 		walk_one_ip4(t, e, ip, next_hop);
 }
 
-/* Several addresses, whose root entries are prefetched 15 lookups ahead. */
+/*
+ * Several addresses, whose root entries are prefetched 15 lookups ahead. The
+ * roots have 32 - shift bits. The root of a table sits at a fixed place of
+ * it: across tables too, the root entry of an address is the first read.
+ */
 static inline void
-lookup_bulk4(const struct pctrie_tbl *t, const uint32_t *ips,
-	     uint64_t *next_hops, const unsigned int n, const bool be)
+lookup_bulk4(const struct pctrie_tbl *t, void * const *dps, const uint32_t *ips,
+	     uint64_t *next_hops, const unsigned int n, const uint8_t shift,
+	     const bool be)
 {
-	const pctrie_slot_t *root = t->root;
-	const uint8_t shift = t->root_shift;
 	const unsigned int ahead = RTE_MIN(PREFETCH_AHEAD, n);
 	unsigned int i;
 	uint64_t e;
@@ -1351,19 +1369,19 @@ lookup_bulk4(const struct pctrie_tbl *t, const uint32_t *ips,
 
 	for (i = 0; i < ahead; i++) {
 		ip = be ? rte_be_to_cpu_32(ips[i]) : ips[i];
-		rte_prefetch0(&root[ip >> shift]);
+		rte_prefetch0(&lookup_tbl(t, dps, i)->root[ip >> shift]);
 	}
 	for (i = 0; i < n; i++) {
 		if (i + ahead < n) {
 			ip = be ? rte_be_to_cpu_32(ips[i + ahead]) : ips[i + ahead];
-			rte_prefetch0(&root[ip >> shift]);
+			rte_prefetch0(&lookup_tbl(t, dps, i + ahead)->root[ip >> shift]);
 		}
 		ip = be ? rte_be_to_cpu_32(ips[i]) : ips[i];
-		e = lookup4_entry(root, shift, ip);
+		e = lookup4_entry(lookup_tbl(t, dps, i)->root, shift, ip);
 		if (likely(PCTRIE_TAG(e) == PCTRIE_T_LEAF))
 			next_hops[i] = PCTRIE_NH(e);
 		else
-			next_hops[i] = walk_ip4(t, e, ip);
+			next_hops[i] = walk_ip4(e, ip, (32 - shift) / 8);
 	}
 }
 
@@ -1372,14 +1390,14 @@ static __rte_noinline void
 lookup_many4(const struct pctrie_tbl *t, const uint32_t *ips,
 	     uint64_t *next_hops, const unsigned int n)
 {
-	lookup_bulk4(t, ips, next_hops, n, false);
+	lookup_bulk4(t, NULL, ips, next_hops, n, t->root_shift, false);
 }
 
 static __rte_noinline void
 lookup_many4_be(const struct pctrie_tbl *t, const uint32_t *ips,
 		uint64_t *next_hops, const unsigned int n)
 {
-	lookup_bulk4(t, ips, next_hops, n, true);
+	lookup_bulk4(t, NULL, ips, next_hops, n, t->root_shift, true);
 }
 
 void
@@ -1415,16 +1433,29 @@ prefetch_step(uint64_t e, const uint8_t *key, unsigned int b)
 	}
 }
 
+/* The root slot of the lookup i, in roots of 32 - shift bits. */
+static inline const pctrie_slot_t *
+root_slot6(const struct pctrie_tbl *t, void * const *dps, unsigned int i,
+	   const uint8_t *key, uint8_t shift)
+{
+	uint32_t v;
+
+	memcpy(&v, key, sizeof(v));
+	return &lookup_tbl(t, dps, i)->root[rte_be_to_cpu_32(v) >> shift];
+}
+
 /*
  * The IPv6 lookups walk by batches: each round moves every walk of the batch
  * one node down and prefetches the node it reads next, so that the cache
- * misses of the walks overlap instead of following each other.
+ * misses of the walks overlap instead of following each other. The roots have
+ * 32 - shift bits, and a table is only read for its root entry.
  */
-static __rte_noinline void
-lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
-	     uint64_t *next_hops, const unsigned int n)
+static inline void
+lookup_batches6(const struct pctrie_tbl *t, void * const *dps,
+		const struct rte_ipv6_addr *ips, uint64_t *next_hops,
+		const unsigned int n, const uint8_t shift)
 {
-	const pctrie_slot_t *root = t->root;
+	const unsigned int root_bytes = (32 - shift) / 8;
 	/* entry, next key byte and lookup of the walks not done */
 	uint64_t e[LOOKUP_BATCH];
 	unsigned int b[LOOKUP_BATCH];
@@ -1432,24 +1463,24 @@ lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
 	unsigned int base, end, i, j, k, nw;
 
 	for (i = 0; i < RTE_MIN(LOOKUP_BATCH, n); i++)
-		rte_prefetch0(&root[pctrie_root_index(t, ips[i].a)]);
+		rte_prefetch0(root_slot6(t, dps, i, ips[i].a, shift));
 	for (base = 0; base < n; base += LOOKUP_BATCH) {
 		end = RTE_MIN(base + LOOKUP_BATCH, n);
 		/* the root entries of the next batch */
 		for (i = end; i < RTE_MIN(end + LOOKUP_BATCH, n); i++)
-			rte_prefetch0(&root[pctrie_root_index(t, ips[i].a)]);
+			rte_prefetch0(root_slot6(t, dps, i, ips[i].a, shift));
 		nw = 0;
 		for (i = base; i < end; i++) {
 			const uint8_t *key = ips[i].a;
-			uint64_t x = pctrie_load(&root[pctrie_root_index(t, key)]);
+			uint64_t x = pctrie_load(root_slot6(t, dps, i, key, shift));
 
 			if (PCTRIE_TAG(x) == PCTRIE_T_LEAF) {
 				next_hops[i] = PCTRIE_NH(x);
 				continue;
 			}
-			prefetch_step(x, key, t->root_bytes);
+			prefetch_step(x, key, root_bytes);
 			e[nw] = x;
-			b[nw] = t->root_bytes;
+			b[nw] = root_bytes;
 			idx[nw++] = i;
 		}
 		while (nw > 0) {
@@ -1470,6 +1501,13 @@ lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
 			nw = k;
 		}
 	}
+}
+
+static __rte_noinline void
+lookup_bulk6(const struct pctrie_tbl *t, const struct rte_ipv6_addr *ips,
+	     uint64_t *next_hops, const unsigned int n)
+{
+	lookup_batches6(t, NULL, ips, next_hops, n, t->root_shift);
 }
 
 static inline uint64_t
@@ -1509,6 +1547,67 @@ pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
 		lookup_few6(t, ips, next_hops, n);
 	else
 		lookup_bulk6(t, ips, next_hops, n);
+}
+
+/*
+ * Lookups across the tables of a group, which have the same root size: the
+ * address i is looked up in the table dps[i].
+ */
+#define GROUP_LOOKUP4(bits, name, be)					\
+static void								\
+name(void * const *dps, const uint32_t *ips, uint64_t *next_hops,	\
+	const unsigned int n)						\
+{									\
+	lookup_bulk4(NULL, dps, ips, next_hops, n, 32 - (bits), be);	\
+}
+
+GROUP_LOOKUP4(8, group_lookup4_8, false)
+GROUP_LOOKUP4(16, group_lookup4_16, false)
+GROUP_LOOKUP4(24, group_lookup4_24, false)
+GROUP_LOOKUP4(8, group_lookup4_8_be, true)
+GROUP_LOOKUP4(16, group_lookup4_16_be, true)
+GROUP_LOOKUP4(24, group_lookup4_24_be, true)
+
+#define GROUP_LOOKUP6(bits, name)					\
+static void								\
+name(void * const *dps, const struct rte_ipv6_addr *ips,		\
+	uint64_t *next_hops, const unsigned int n)			\
+{									\
+	lookup_batches6(NULL, dps, ips, next_hops, n, 32 - (bits));	\
+}
+
+GROUP_LOOKUP6(8, group_lookup6_8)
+GROUP_LOOKUP6(16, group_lookup6_16)
+GROUP_LOOKUP6(24, group_lookup6_24)
+
+pctrie_group_lookup4_t
+pctrie_group_lookup4(uint8_t root_bits, bool be)
+{
+	switch (root_bits) {
+	case 8:
+		return be ? group_lookup4_8_be : group_lookup4_8;
+	case 16:
+		return be ? group_lookup4_16_be : group_lookup4_16;
+	case 24:
+		return be ? group_lookup4_24_be : group_lookup4_24;
+	default:
+		return NULL;
+	}
+}
+
+pctrie_group_lookup6_t
+pctrie_group_lookup6(uint8_t root_bits)
+{
+	switch (root_bits) {
+	case 8:
+		return group_lookup6_8;
+	case 16:
+		return group_lookup6_16;
+	case 24:
+		return group_lookup6_24;
+	default:
+		return NULL;
+	}
 }
 
 /*
