@@ -7,6 +7,7 @@
 
 #include <limits.h>
 #include <stdalign.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -112,9 +113,16 @@ enum {
 	PCTRIE_NB_KINDS
 };
 
+/* Counts of the nodes of one kind. */
+struct pctrie_node_counts {
+	uint64_t nb_all;        /* in the table of all its routes */
+};
+
 /* Nodes of one table, each kind cut from its own chunks. */
 struct pctrie_pool {
 	struct fib_chunks allocs[PCTRIE_NB_KINDS];
+	size_t max_size;        /* most bytes of the chunks, 0: no limit */
+	struct pctrie_node_counts counts[PCTRIE_NB_KINDS];
 };
 
 struct pctrie_tbl {
@@ -168,11 +176,21 @@ pctrie_load(const pctrie_slot_t *slot)
 #endif
 }
 
-/* Write a slot that no lookup can reach yet. */
+/*
+ * Slot accessors of the writer. A node is filled with pctrie_slot_init() while
+ * no lookup can reach it, then made reachable by one pctrie_slot_publish():
+ * everything it points to must be complete before.
+ */
 static inline void
 pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
 {
 	rte_atomic_store_explicit(slot, e, rte_memory_order_relaxed);
+}
+
+static inline void
+pctrie_slot_publish(pctrie_slot_t *slot, uint64_t e)
+{
+	rte_atomic_store_explicit(slot, e, rte_memory_order_release);
 }
 
 /*
@@ -212,6 +230,7 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
 /* A leaf: the next hop of the route of length len, or PCTRIE_NO_ROUTE. */
 #define PCTRIE_LEAF(nh, len)    (((uint64_t)((len) + 1) << PCTRIE_LEN_SHIFT) | \
 				 ((uint64_t)(nh) << PCTRIE_NH_SHIFT))
+#define PCTRIE_LEAF_LEN(e)      ((int)((e) >> PCTRIE_LEN_SHIFT) - 1)
 
 struct rte_fib_pctrie_conf;
 
@@ -223,10 +242,19 @@ void
 pctrie_free(void *dp);
 
 int
-pctrie_pool_init(struct pctrie_pool *p, int socket_id);
+pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size);
 
 void
 pctrie_pool_free(struct pctrie_pool *p);
+
+void *
+pctrie_pool_get(struct pctrie_pool *p, unsigned int kind);
+
+int
+pctrie_pool_reserve(struct pctrie_pool *p);
+
+void
+pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t nh);
 
 void
 pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
@@ -239,5 +267,16 @@ pctrie_lookup_bulk4_be(void *dp, const uint32_t *ips, uint64_t *next_hops,
 void
 pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,
 		    uint64_t *next_hops, const unsigned int n);
+
+struct rte_fib;
+struct rte_fib6;
+
+int
+pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
+	       uint64_t next_hop, int op);
+
+int
+pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
+	       uint8_t depth, uint64_t next_hop, int op);
 
 #endif /* _PCTRIE_H_ */
