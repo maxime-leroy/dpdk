@@ -116,7 +116,7 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
 	case RTE_FIB_PCTRIE:
 		RTE_BUILD_BUG_ON(sizeof(conf->pctrie) > sizeof(conf->dir24_8));
 		fib->dp = pctrie_create(dp_name, socket_id, &conf->pctrie,
-					conf->default_nh);
+					sizeof(uint32_t), conf->default_nh);
 		if (fib->dp == NULL)
 			return -rte_errno;
 

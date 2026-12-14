@@ -6,6 +6,7 @@ sources = files(
         'dir24_8.c',
         'fib_chunks.c',
         'pctrie.c',
+        'pctrie_audit.c',
         'pctrie_lookup.c',
         'pctrie_pool.c',
         'pctrie_route.c',
