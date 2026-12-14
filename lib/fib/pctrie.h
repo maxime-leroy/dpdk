@@ -8,8 +8,11 @@
 #include <limits.h>
 #include <stdalign.h>
 #include <stdint.h>
+#include <string.h>
 
+#include <rte_atomic.h>
 #include <rte_bitops.h>
+#include <rte_byteorder.h>
 #include <rte_common.h>
 #include <rte_ip6.h>
 #include <rte_stdatomic.h>
@@ -71,6 +74,10 @@
 /* The length in a leaf that belongs to no route. */
 #define PCTRIE_NO_ROUTE (-1)
 
+/* Bytes of the longest key, and 64-bit words they take. */
+#define PCTRIE_KEY_MAX          RTE_IPV6_ADDR_SIZE
+#define PCTRIE_KEY_WORDS        (PCTRIE_KEY_MAX / sizeof(uint64_t))
+
 /* The key bits of one level, and the slots of a group: one per value of them. */
 #define PCTRIE_LEVEL_BITS       CHAR_BIT
 #define PCTRIE_GROUP_SLOTS      (1 << PCTRIE_LEVEL_BITS)
@@ -78,7 +85,8 @@
 /* rte_fib_pctrie_conf::max_size is in kB. */
 #define PCTRIE_BYTES_PER_KB     1024
 
-/* Most bits of the root index. */
+/* The root index is read from the first bits of the key, at most that many. */
+#define PCTRIE_ROOT_WORD_BITS   32
 #define PCTRIE_ROOT_BITS_MAX    24
 
 /* Root bits of a table whose configuration gives none. */
@@ -112,16 +120,91 @@ struct pctrie_pool {
 
 struct pctrie_tbl {
 	uint8_t root_bits;
+	uint8_t root_shift;     /* PCTRIE_ROOT_WORD_BITS - root_bits */
+	uint8_t root_bytes;     /* root_bits / PCTRIE_LEVEL_BITS */
 	struct pctrie_pool pool;
 	/* indexed by the first root_bits of the key */
 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
 };
+
+/* The index of a key in the root of a table, shift being its root_shift. */
+static inline uint32_t
+pctrie_root_index(const uint8_t *key, uint8_t shift)
+{
+	uint32_t v;
+
+	memcpy(&v, key, sizeof(v));
+	return rte_be_to_cpu_32(v) >> shift;
+}
+
+/* An IPv4 address, in network byte order, as a key: its bytes, then zeroes. */
+static inline void
+pctrie_key_from_ip4(uint8_t key[PCTRIE_KEY_MAX], rte_be32_t ip)
+{
+	/* the address is the first 4 bytes of the first word, as they are in memory */
+#if RTE_BYTE_ORDER == RTE_BIG_ENDIAN
+	const unsigned int shift = CHAR_BIT * sizeof(ip);
+#else
+	const unsigned int shift = 0;
+#endif
+	const uint64_t w[PCTRIE_KEY_WORDS] = { (uint64_t)ip << shift };
+
+	memcpy(key, w, PCTRIE_KEY_MAX);
+}
+
+/*
+ * Read an entry: the writer publishes a node with a release store, and a
+ * lookup only reads a node through the entry that points to it.
+ */
+static inline uint64_t
+pctrie_load(const pctrie_slot_t *slot)
+{
+#ifdef RTE_ARCH_64
+	uint64_t e = *(const uint64_t *)(uintptr_t)slot;
+
+	/* the entry is read once: the compiler may not read the slot again */
+	rte_compiler_barrier();
+	return e;
+#else
+	return rte_atomic_load_explicit(slot, rte_memory_order_relaxed);
+#endif
+}
 
 /* Write a slot that no lookup can reach yet. */
 static inline void
 pctrie_slot_init(pctrie_slot_t *slot, uint64_t e)
 {
 	rte_atomic_store_explicit(slot, e, rte_memory_order_relaxed);
+}
+
+/*
+ * Move a walk one node down: return the entry that the group of the entry e
+ * holds for key, whose bytes before *byte_idx are already read, and move
+ * *byte_idx past the byte the group reads.
+ */
+static inline uint64_t
+pctrie_step(uint64_t e, const uint8_t *key, unsigned int *byte_idx)
+{
+	const struct pctrie_group *g;
+	const pctrie_slot_t *slot;
+
+	g = PCTRIE_PTR(e);
+	slot = &g->slots[key[*byte_idx]];
+	(*byte_idx)++;
+	return pctrie_load(slot);
+}
+
+/*
+ * Follow the entry e of a root slot down to a leaf and return its next hop.
+ * key points to PCTRIE_KEY_MAX bytes; an IPv4 key is padded with zeroes.
+ */
+static inline uint64_t
+pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
+{
+	while (PCTRIE_TAG(e) != PCTRIE_T_LEAF)
+		e = pctrie_step(e, key, &byte_idx);
+
+	return PCTRIE_NH(e);
 }
 
 /*
@@ -150,6 +233,10 @@ pctrie_pool_free(struct pctrie_pool *p);
 void
 pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
 		    const unsigned int n);
+
+void
+pctrie_lookup_bulk4_be(void *dp, const uint32_t *ips, uint64_t *next_hops,
+		       const unsigned int n);
 
 void
 pctrie_lookup_bulk6(void *dp, const struct rte_ipv6_addr *ips,

@@ -120,7 +120,8 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
 		if (fib->dp == NULL)
 			return -rte_errno;
 
-		fib->lookup = pctrie_lookup_bulk4;
+		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
+			      pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
 		return 0;
 	default:
 		return -EINVAL;
@@ -359,6 +360,8 @@ rte_fib_select_lookup(struct rte_fib *fib,
 			return -EINVAL;
 		fib->lookup = fn;
 		return 0;
+	case RTE_FIB_PCTRIE:
+		return type == RTE_FIB_LOOKUP_DEFAULT ? 0 : -EINVAL;
 	default:
 		return -EINVAL;
 	}
