@@ -71,7 +71,8 @@ New Features
   ``root_bits`` brings it down to 512 KB or 2 KB.
   A host route costs one 64-byte node instead of a chain of 256-entry groups,
   and a route with the next hop of its covering route is not written.
-  The memory of the nodes is taken when they are needed.
+  The memory of the nodes is taken when they are needed
+  and given back when the routes that need it are deleted.
 
 
 Removed Items
