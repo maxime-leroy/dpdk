@@ -54,8 +54,9 @@
  * tt is 01 for a group, 10 for a skip and 11 for a wide skip; byte is the
  * index of the key byte after a skip (modulo 16), 0 for a group.
  *
- * The shape of a table only depends on the routes it holds, never on the
- * order in which they were added or removed.
+ * The shape of a table only depends on the routes it holds, and on their next
+ * hops for the routes it hides, never on the order in which they were added
+ * or removed.
  *
  * Names used throughout: t is a table, p its pool, g a group, s a skip, e an
  * entry, depth the depth of a slot in bits (the key bits read before it),
@@ -195,6 +196,8 @@ struct pctrie_tbl {
 	uint8_t root_shift;     /* PCTRIE_ROOT_WORD_BITS - root_bits */
 	uint8_t root_bytes;     /* root_bits / PCTRIE_LEVEL_BITS */
 	uint8_t key_len;        /* 4 or 16 */
+	/* no route with the next hop of its covering route is written */
+	bool hide;
 	uint64_t def_nh;
 	struct pctrie_pool pool;
 	/* indexed by the first root_bits of the key */

@@ -136,18 +136,16 @@ pctrie_pool_retire(struct pctrie_pool *p, void *node)
  * waiting for the lookups, so that no delete and no next hop change ever
  * lacks one.
  *
- * Deletes leave a subset of the routes. Whatever the subset, its table never
- * has more:
+ * The table holds a subset of the routes of the FIB: the visible ones, at
+ * any point of an update. Whatever the subset, its table never has more:
  *
  *   groups      than the table of all the routes
- *   skips       than the groups and the skips of that table together: a
- *               delete may turn a group into a skip
+ *   skips       than the groups and the skips of that table together
  *   wide skips  than the routes that can end inside a skip: each wide skip
  *               holds the end of one, and no two hold the same
  *
- * The pool owns that much for all the routes, where a wide skip counts as a
- * skip, plus what one add takes before the nodes it replaces are removed,
- * which covers what one delete takes.
+ * The pool owns that much, plus what one add takes before the nodes it
+ * replaces are removed, which covers what one delete takes.
  */
 static uint64_t
 pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
