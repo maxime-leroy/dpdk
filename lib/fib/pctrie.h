@@ -433,6 +433,9 @@ pctrie_pool_put(struct pctrie_pool *p, void *node);
 void
 pctrie_pool_retire(struct pctrie_pool *p, void *node);
 
+uint64_t
+pctrie_pool_min_node_count(const struct pctrie_pool *p, unsigned int kind);
+
 int
 pctrie_pool_reserve(struct pctrie_pool *p);
 

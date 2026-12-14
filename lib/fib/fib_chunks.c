@@ -35,15 +35,24 @@ find_free_chunk(const struct fib_chunks *a, uint32_t from)
 {
 	ssize_t bit;
 
-	if (from >= a->nb_chunks)
+	if (from >= a->chunks_end)
 		return FIB_CHUNK_NONE;
 
-	bit = rte_bitset_find_set(a->free_map, a->nb_chunks, from,
-				  a->nb_chunks - from);
+	bit = rte_bitset_find_set(a->free_map, a->chunks_end, from,
+				  a->chunks_end - from);
 	if (bit < 0)
 		return FIB_CHUNK_NONE;
 
 	return bit;
+}
+
+/* The index chunk is the one of a chunk whose objects are all free. */
+static bool
+chunk_is_empty(const struct fib_chunks *a, uint32_t chunk)
+{
+	const struct fib_chunk *c = &a->chunks[chunk];
+
+	return c->mem != NULL && c->nb_free_objs == a->conf.objs_per_chunk;
 }
 
 RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_put)
@@ -58,6 +67,8 @@ fib_chunks_put(struct fib_chunks *a, struct fib_chunk_obj *obj, uint32_t chunk)
 
 	if (c->nb_free_objs == 1)
 		rte_bitset_set(a->free_map, chunk);
+	if (chunk_is_empty(a, chunk))
+		a->nb_empty_chunks++;
 	if (chunk < a->first_free)
 		a->first_free = chunk;
 }
@@ -91,7 +102,7 @@ fib_chunks_free(struct fib_chunks *a)
 {
 	uint32_t i;
 
-	for (i = 0; i < a->nb_chunks; i++)
+	for (i = 0; i < a->chunks_end; i++)
 		rte_free(a->chunks[i].mem);
 
 	rte_free(a->chunks);
@@ -129,11 +140,27 @@ table_grow(struct fib_chunks *a)
 	return 0;
 }
 
+/* The index for a new chunk: the one of a chunk given back, or the next one. */
+static uint32_t
+find_unused_index(const struct fib_chunks *a)
+{
+	uint32_t chunk;
+
+	if (a->nb_chunks == a->chunks_end)
+		return a->chunks_end;
+
+	for (chunk = 0; chunk < a->chunks_end; chunk++)
+		if (a->chunks[chunk].mem == NULL)
+			break;
+
+	return chunk;
+}
+
 RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_alloc_chunk)
 int
 fib_chunks_alloc_chunk(struct fib_chunks *a)
 {
-	uint32_t chunk = a->nb_chunks;
+	uint32_t chunk = find_unused_index(a);
 	uint8_t *mem;
 	uint32_t i;
 	int ret;
@@ -151,6 +178,8 @@ fib_chunks_alloc_chunk(struct fib_chunks *a)
 
 	a->chunks[chunk] = (struct fib_chunk){ .mem = mem };
 	a->nb_chunks++;
+	if (chunk == a->chunks_end)
+		a->chunks_end++;
 
 	/* cut the chunk into objects, all free */
 	for (i = 0; i < a->conf.objs_per_chunk; i++)
@@ -171,6 +200,8 @@ fib_chunks_get(struct fib_chunks *a, uint32_t *chunk)
 
 	*chunk = a->first_free;
 	c = &a->chunks[*chunk];
+	if (chunk_is_empty(a, *chunk))
+		a->nb_empty_chunks--;
 
 	o = SLIST_FIRST(&c->free);
 	SLIST_REMOVE_HEAD(&c->free, next);
@@ -184,6 +215,52 @@ fib_chunks_get(struct fib_chunks *a, uint32_t *chunk)
 	}
 
 	return o;
+}
+
+/* Give a chunk whose objects are all free back to the EAL heap. */
+static void
+free_chunk(struct fib_chunks *a, uint32_t chunk)
+{
+	struct fib_chunk *c = &a->chunks[chunk];
+
+	a->nb_free_objs -= c->nb_free_objs;
+	a->nb_empty_chunks--;
+	a->nb_chunks--;
+	rte_bitset_clear(a->free_map, chunk);
+
+	rte_free(c->mem);
+	*c = (struct fib_chunk){ .mem = NULL };
+
+	if (a->first_free == chunk)
+		a->first_free = find_free_chunk(a, chunk + 1);
+
+	while (a->chunks_end > 0 && a->chunks[a->chunks_end - 1].mem == NULL)
+		a->chunks_end--;
+}
+
+/* A chunk can be given back: nb_spare_chunks empty ones stay, and min_objs objects. */
+static bool
+can_shrink(const struct fib_chunks *a, uint64_t min_objs, uint32_t nb_spare_chunks)
+{
+	if (a->nb_empty_chunks <= nb_spare_chunks)
+		return false;
+
+	/* at least one chunk here: the subtraction cannot wrap */
+	return fib_chunks_obj_count(a) - a->conf.objs_per_chunk >= min_objs;
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_shrink)
+void
+fib_chunks_shrink(struct fib_chunks *a, uint64_t min_objs, uint32_t nb_spare_chunks)
+{
+	uint32_t chunk = a->chunks_end;
+
+	/* the chunks are only walked when one of them can be given back */
+	while (chunk > 0 && can_shrink(a, min_objs, nb_spare_chunks)) {
+		chunk--;
+		if (chunk_is_empty(a, chunk))
+			free_chunk(a, chunk);
+	}
 }
 
 /* The free objects of the chunk of index chunk, or -1 if one is not in it. */
@@ -217,15 +294,18 @@ RTE_EXPORT_INTERNAL_SYMBOL(fib_chunks_audit)
 int
 fib_chunks_audit(const struct fib_chunks *a)
 {
-	uint32_t first_free = FIB_CHUNK_NONE;
+	uint32_t first_free = FIB_CHUNK_NONE, nb_empty_chunks = 0, nb_chunks = 0;
 	uint64_t nb_free_objs = 0;
 	int ret = 0;
 	uint32_t i;
 
 	/* count again the chunks and their free objects, from their free lists */
-	for (i = 0; i < a->nb_chunks; i++) {
+	for (i = 0; i < a->chunks_end; i++) {
 		const struct fib_chunk *c = &a->chunks[i];
 		int64_t n;
+
+		if (c->mem == NULL)
+			continue;
 
 		n = count_free_objs(a, i);
 		if (n != c->nb_free_objs) {
@@ -235,7 +315,10 @@ fib_chunks_audit(const struct fib_chunks *a)
 			continue;
 		}
 
+		nb_chunks++;
 		nb_free_objs += n;
+		if (n == a->conf.objs_per_chunk)
+			nb_empty_chunks++;
 		if (n != 0 && first_free == FIB_CHUNK_NONE)
 			first_free = i;
 	}
@@ -248,11 +331,20 @@ fib_chunks_audit(const struct fib_chunks *a)
 		}
 	}
 
+	/* the last index in use is the one of a chunk */
+	if (a->chunks_end != 0 && a->chunks[a->chunks_end - 1].mem == NULL) {
+		FIB_LOG(ERR, "chunk indexes left after the last chunk");
+		ret = -EINVAL;
+	}
+
 	/* the counters match what was counted again */
-	if (nb_free_objs != a->nb_free_objs || first_free != a->first_free) {
-		FIB_LOG(ERR, "counted again %" PRIu64 " free objects, first free %u; "
-			"the counters say %" PRIu64 ", %u", nb_free_objs, first_free,
-			a->nb_free_objs, a->first_free);
+	if (nb_chunks != a->nb_chunks || nb_free_objs != a->nb_free_objs ||
+	    nb_empty_chunks != a->nb_empty_chunks || first_free != a->first_free) {
+		FIB_LOG(ERR, "counted again %u chunks, %" PRIu64 " free objects, "
+			"%u empty chunks, first free %u; the counters say %u, %"
+			PRIu64 ", %u, %u", nb_chunks, nb_free_objs, nb_empty_chunks,
+			first_free, a->nb_chunks, a->nb_free_objs,
+			a->nb_empty_chunks, a->first_free);
 		ret = -EINVAL;
 	}
 

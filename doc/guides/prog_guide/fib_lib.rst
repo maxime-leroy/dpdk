@@ -185,14 +185,26 @@ whose zeroes give the defaults:
 
 The FIB takes memory by chunks of 16 groups, 256 skips or 16 wide skips,
 about 33 KB, 16 KB and 3 KB, when nodes are needed,
-up to its limit if any, and keeps it.
+up to its limit if any.
 The limit counts the chunks of every kind, full or not:
 an add can fail with ``-ENOSPC`` while another kind has free nodes.
+It gives back the chunks whose nodes are all free,
+but one of each kind and those holding the nodes the deletes may need,
+with a margin of half the nodes of a chunk, so that routes that come and go
+do not take and give back a chunk at each update.
+An add that is refused a chunk first gives back that margin
+and the chunks kept for later, of every kind, then asks again.
+Nodes are never moved: a chunk keeps its memory while one of its nodes is in use.
+Nodes removed while lookups may still read them
+keep their chunk until an update finds that the readers
+have reported a quiescent state:
+until then, an add can fail with ``-ENOSPC`` at the limit.
 The FIB owns the nodes that all its routes would take if none were hidden,
 a skip for each of their groups,
 and a wide skip for each route that can end inside a skip,
 so that showing a hidden route never fails
 when its covering route goes or changes its next hop.
+It does not give their memory back, even when few of them are in use.
 An add leaves the FIB unchanged when the FIB cannot own
 the nodes of the new route and keep free, on top of them,
 the nodes of the largest add, 2 groups, 3 skips and 2 wide skips.
@@ -216,8 +228,9 @@ the thread that updates a FIB must not be an online reader
 of its RCU QSBR variable.
 
 Without an RCU QSBR variable, a node removed by an update
-is free again before the update returns, and may be reused:
+is free again before the update returns, and may be reused or given back:
 no lookup may run on the FIB while it is updated.
+A lookup would read freed memory.
 
 
 Use cases

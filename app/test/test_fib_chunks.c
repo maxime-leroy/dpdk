@@ -19,6 +19,7 @@
 #define NB_CHUNKS       200     /* more than the bits of a word of the bitset */
 #define NEAR_CHUNK      10      /* a chunk in the first word of the bitset */
 #define FAR_CHUNK       100     /* a chunk in the second word of the bitset */
+#define NB_GIVEN        10      /* chunks given back by a shrink with a minimum */
 
 /* Chunks taken from the system, and free objects among theirs. */
 static int
@@ -110,10 +111,11 @@ test_take_put(void)
 
 /*
  * More chunks than one word of the bitset holds: the objects still come from
- * the lowest chunk with free ones.
+ * the lowest chunk with free ones, the highest empty chunks are given back
+ * first, and a chunk given back leaves an entry that the next chunk takes.
  */
 static int
-test_many_chunks(void)
+test_shrink(void)
 {
 	struct fib_chunks_conf conf = { .obj_size = BIG, .objs_per_chunk = 1 };
 	const uint32_t n = NB_CHUNKS;
@@ -147,9 +149,45 @@ test_many_chunks(void)
 		    "object not taken from the lowest chunk");
 	fib_chunks_put(&a, o[1], 1);
 
+	/* nothing is given back when fewer objects than asked would stay */
+	TEST_ASSERT_EQUAL(a.nb_empty_chunks, n / 2, "%u empty chunks",
+			  a.nb_empty_chunks);
+	fib_chunks_shrink(&a, n, 1);
+	TEST_ASSERT_SUCCESS(expect(&a, n, n / 2), "chunks given back below the minimum");
+
+	/* the highest empty chunks go first, down to the minimum */
+	fib_chunks_shrink(&a, n - NB_GIVEN, 1);
+	TEST_ASSERT_SUCCESS(expect(&a, n - NB_GIVEN, n / 2 - NB_GIVEN),
+			    "%u chunks not given back", NB_GIVEN);
+	/* the empty chunks have the odd indexes */
+	TEST_ASSERT(!fib_chunks_is_valid_chunk(&a, n - 1) &&
+		    !fib_chunks_is_valid_chunk(&a, n - 2 * NB_GIVEN + 1) &&
+		    fib_chunks_is_valid_chunk(&a, n - 2 * NB_GIVEN - 1),
+		    "not the highest chunks given back");
+
+	/* without a minimum, the spare empty chunk stays: the lowest */
+	fib_chunks_shrink(&a, 0, 1);
+	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 1, 1), "one empty chunk kept");
+	TEST_ASSERT_EQUAL(a.nb_empty_chunks, 1, "%u empty chunks",
+			  a.nb_empty_chunks);
+	TEST_ASSERT(fib_chunks_is_valid_chunk(&a, 0) && fib_chunks_is_valid_chunk(&a, 1) &&
+		    !fib_chunks_is_valid_chunk(&a, 3) && !fib_chunks_is_valid_chunk(&a, n),
+		    "chunks given back still there");
+	TEST_ASSERT_EQUAL(a.chunks_end, n - 1, "entries after the last chunk");
+
+	/* the next chunk takes the lowest index given back, the second odd one */
+	TEST_ASSERT_SUCCESS(fib_chunks_alloc_chunk(&a), "no chunk");
+	TEST_ASSERT(fib_chunks_is_valid_chunk(&a, 3), "new chunk not at index 3");
+	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 2, 2), "one more chunk");
+
 	for (i = 0; i < n; i += 2)
 		fib_chunks_put(&a, o[i], i);
-	TEST_ASSERT_SUCCESS(expect(&a, n, n), "all free");
+	TEST_ASSERT_SUCCESS(expect(&a, n / 2 + 2, n / 2 + 2), "all free");
+
+	/* without a spare chunk, every empty chunk is given back */
+	fib_chunks_shrink(&a, 0, 0);
+	TEST_ASSERT_SUCCESS(expect(&a, 0, 0), "empty chunks kept");
+	TEST_ASSERT_EQUAL(a.chunks_end, 0, "entries after the last chunk");
 	fib_chunks_free(&a);
 	return TEST_SUCCESS;
 }
@@ -180,7 +218,7 @@ static struct unit_test_suite fib_chunks_tests = {
 	.unit_test_cases = {
 		TEST_CASE(test_init),
 		TEST_CASE(test_take_put),
-		TEST_CASE(test_many_chunks),
+		TEST_CASE(test_shrink),
 		TEST_CASE(test_audit),
 		TEST_CASES_END()
 	}

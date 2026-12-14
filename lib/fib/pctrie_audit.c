@@ -313,13 +313,9 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
 		[PCTRIE_K_SKIP] = res->nb_skips - res->nb_wide_skips,
 		[PCTRIE_K_WIDE_SKIP] = res->nb_wide_skips,
 	};
-	/* the nodes of each kind the pool owns at least, for all the routes */
-	const uint64_t nb_needed[PCTRIE_NB_KINDS] = {
-		[PCTRIE_K_GROUP] = nb_all_groups,
-		[PCTRIE_K_SKIP] = nb_all_groups + nb_all_skips,
-		[PCTRIE_K_WIDE_SKIP] = p->nb_inner_ends,
-	};
-	uint64_t nb_waiting = 0;
+	/* a route below the root has a node, and the pool was asked for its reserve */
+	const bool reserved = nb_all_groups + nb_all_skips != 0;
+	uint64_t nb_waiting = 0, nb_needed;
 	unsigned int kind;
 
 	/* the counters of all the routes match the RIB */
@@ -353,10 +349,11 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
 		CHECK(ctx, nb_found[kind] == pool_used_count(p, kind),
 		      "%" PRIu64 " nodes of kind %u in the table, %" PRIu64
 		      " counted by the pool", nb_found[kind], kind, pool_used_count(p, kind));
-		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed[kind],
+		nb_needed = reserved ? pctrie_pool_min_node_count(p, kind) : 0;
+		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed,
 		      "%" PRIu64 " nodes of kind %u owned, %" PRIu64
 		      " needed for all the routes: updates may fail",
-		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed[kind]);
+		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed);
 		nb_waiting += p->counts[kind].nb_waiting;
 	}
 
