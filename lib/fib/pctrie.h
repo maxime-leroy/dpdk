@@ -15,6 +15,7 @@
 #include <rte_bitops.h>
 #include <rte_byteorder.h>
 #include <rte_common.h>
+#include <rte_compat.h>
 #include <rte_ip6.h>
 #include <rte_stdatomic.h>
 
@@ -132,6 +133,7 @@ struct pctrie_tbl {
 	uint8_t root_bits;
 	uint8_t root_shift;     /* PCTRIE_ROOT_WORD_BITS - root_bits */
 	uint8_t root_bytes;     /* root_bits / PCTRIE_LEVEL_BITS */
+	uint8_t key_len;        /* 4 or 16 */
 	uint64_t def_nh;
 	struct pctrie_pool pool;
 	/* indexed by the first root_bits of the key */
@@ -228,7 +230,7 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
 }
 
 /*
- * Leaves, for the writer.
+ * Leaves, for the writer and the audit.
  */
 
 /* A leaf: the next hop of the route of length len, or PCTRIE_NO_ROUTE. */
@@ -247,7 +249,8 @@ struct rte_fib_pctrie_conf;
 
 struct pctrie_tbl *
 pctrie_create(const char *name, int socket_id,
-	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh);
+	      const struct rte_fib_pctrie_conf *conf, uint8_t key_len,
+	      uint64_t def_nh);
 
 void
 pctrie_free(void *dp);
@@ -295,5 +298,40 @@ pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
 int
 pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
 	       uint8_t depth, uint64_t next_hop, int op);
+
+/* What the unit tests read from a table. */
+struct pctrie_audit {
+	uint64_t nb_groups;             /* groups in the table */
+	uint64_t nb_free_groups;        /* groups that can be taken at once */
+	uint64_t nb_all_groups;         /* groups of the table of all the routes */
+	uint64_t digest;                /* of the nodes and leaves: equal for two equal tables */
+};
+
+/*
+ * Walk the whole table and check that it has the shape its definition gives,
+ * that each node is in use and reached from one entry, and that the counts of
+ * the nodes of all the routes, nb_all, recounted from the RIB, are those of its
+ * pool.
+ */
+int
+pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KINDS],
+		   struct pctrie_audit *res);
+
+/*
+ * Walk the whole table of a FIB and check that it has the shape its definition
+ * gives: no group that should be a leaf, leaves consistent with the depth of
+ * their slot, nodes in use and reached from one entry each, node counts equal
+ * to the counters of the pool. The next hops are not compared with the routes:
+ * the tests do it by lookups.
+ * Returns 0, -ENOMEM, or -EINVAL after logging what is wrong.
+ */
+__rte_internal
+int
+rte_fib_pctrie_audit(struct rte_fib *fib, struct pctrie_audit *res);
+
+/* The same for an IPv6 FIB. */
+__rte_internal
+int
+rte_fib6_pctrie_audit(struct rte_fib6 *fib, struct pctrie_audit *res);
 
 #endif /* _PCTRIE_H_ */
