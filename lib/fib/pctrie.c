@@ -53,6 +53,8 @@ pctrie_create(const char *name, int socket_id,
 	}
 
 	t->root_bits = root_bits;
+	t->root_shift = PCTRIE_ROOT_WORD_BITS - root_bits;
+	t->root_bytes = root_bits / PCTRIE_LEVEL_BITS;
 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
 		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
 
@@ -70,29 +72,4 @@ pctrie_free(void *dp)
 
 	pctrie_pool_free(&t->pool);
 	rte_free(t);
-}
-
-/* The table takes no route: every entry of its root holds the default next hop. */
-static void
-lookup_default(const struct pctrie_tbl *t, uint64_t *next_hops, unsigned int n)
-{
-	uint64_t nh = PCTRIE_NH(rte_atomic_load_explicit(&t->root[0], rte_memory_order_relaxed));
-	unsigned int i;
-
-	for (i = 0; i < n; i++)
-		next_hops[i] = nh;
-}
-
-void
-pctrie_lookup_bulk4(void *dp, __rte_unused const uint32_t *ips, uint64_t *next_hops,
-		    const unsigned int n)
-{
-	lookup_default(dp, next_hops, n);
-}
-
-void
-pctrie_lookup_bulk6(void *dp, __rte_unused const struct rte_ipv6_addr *ips,
-		    uint64_t *next_hops, const unsigned int n)
-{
-	lookup_default(dp, next_hops, n);
 }
