@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include <rte_byteorder.h>
+#include <rte_cycles.h>
 #include <rte_debug.h>
 #include <rte_errno.h>
 #include <rte_fib.h>
@@ -19,7 +20,13 @@
 #include <rte_fib_pctrie.h>
 #include <rte_ip.h>
 #include <rte_ip6.h>
+#include <rte_launch.h>
+#include <rte_lcore.h>
+#include <rte_malloc.h>
+#include <rte_pause.h>
 #include <rte_random.h>
+#include <rte_rcu_qsbr.h>
+#include <rte_stdatomic.h>
 
 #include "pctrie.h"
 #include "test.h"
@@ -486,6 +493,7 @@ static int
 test_invalid(void)
 {
 	struct rte_fib_pctrie_conf pconf = { .max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1 };
+	struct rte_fib_rcu_config rcu = { .v = NULL };
 	uint8_t key[KEY_MAX] = {10};
 	struct tfib f;
 
@@ -524,6 +532,8 @@ test_invalid(void)
 			  "DIR24_8 lookup selected");
 	TEST_ASSERT_SUCCESS(rte_fib_select_lookup(f.fib, RTE_FIB_LOOKUP_DEFAULT),
 			    "default lookup refused");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EINVAL,
+			  "RCU added without a QS variable");
 	tfib_free(&f);
 
 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 0, POOL_SIZE, DEF_NH),
@@ -1205,6 +1215,7 @@ test_next_hop_change(void)
 	TEST_ASSERT_EQUAL(after.nb_skips, before.nb_skips, "skips changed");
 	TEST_ASSERT_EQUAL(after.nb_free_groups, before.nb_free_groups, "a group was taken");
 	TEST_ASSERT_EQUAL(after.nb_free_skips, before.nb_free_skips, "a skip was taken");
+	TEST_ASSERT_EQUAL(after.nb_waiting, 0, "a node was removed");
 
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 20, "new next hop");
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_top), 1, "covering route changed");
@@ -1430,6 +1441,677 @@ test_full_pool_groups(void)
 	tfib_free(&f);
 
 	return TEST_SUCCESS;
+}
+
+static struct rte_rcu_qsbr *
+qs_create(void)
+{
+	struct rte_rcu_qsbr *v;
+
+	v = rte_zmalloc(NULL, rte_rcu_qsbr_get_memsize(1), RTE_CACHE_LINE_SIZE);
+	if (v != NULL)
+		rte_rcu_qsbr_init(v, 1);
+
+	return v;
+}
+
+/*
+ * A reader of the RCU QS variable hold_qs on a worker lcore: online from
+ * hold_start() until the time hold_until, without a quiescent state before.
+ */
+static struct rte_rcu_qsbr *hold_qs;
+static RTE_ATOMIC(uint64_t) hold_until;
+static RTE_ATOMIC(bool) hold_online;
+static RTE_ATOMIC(bool) hold_offline;
+
+static int
+hold_main(void *arg)
+{
+	RTE_SET_USED(arg);
+	rte_rcu_qsbr_thread_online(hold_qs, 0);
+	rte_atomic_store_explicit(&hold_online, true, rte_memory_order_release);
+	while (rte_get_timer_cycles() <
+	       rte_atomic_load_explicit(&hold_until, rte_memory_order_acquire))
+		rte_pause();
+
+	rte_atomic_store_explicit(&hold_offline, true, rte_memory_order_release);
+	rte_rcu_qsbr_thread_offline(hold_qs, 0);
+
+	return 0;
+}
+
+/* Start the reader of v on a worker lcore: it stays online until told. */
+static int
+hold_start(struct rte_rcu_qsbr *v, unsigned int *worker)
+{
+	*worker = rte_get_next_lcore(-1, 1, 0);
+	if (*worker == RTE_MAX_LCORE) {
+		printf("Not enough lcores for the reader, skipping\n");
+		return TEST_SKIPPED;
+	}
+
+	hold_qs = v;
+	rte_atomic_store_explicit(&hold_until, UINT64_MAX, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&hold_online, false, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&hold_offline, false, rte_memory_order_relaxed);
+	TEST_ASSERT_SUCCESS(rte_rcu_qsbr_thread_register(v, 0), "register failed");
+	TEST_ASSERT_SUCCESS(rte_eal_remote_launch(hold_main, NULL, *worker),
+			    "reader launch failed");
+	while (!rte_atomic_load_explicit(&hold_online, rte_memory_order_acquire))
+		rte_pause();
+
+	return TEST_SUCCESS;
+}
+
+/* The reader goes offline in ms milliseconds. */
+static void
+hold_release(unsigned int ms)
+{
+	rte_atomic_store_explicit(&hold_until,
+				  rte_get_timer_cycles() + rte_get_timer_hz() * ms / 1000,
+				  rte_memory_order_release);
+}
+
+/* The reader has gone offline. */
+static bool
+hold_is_offline(void)
+{
+	return rte_atomic_load_explicit(&hold_offline, rte_memory_order_acquire);
+}
+
+/* Let the reader go offline now, and wait for it. */
+static void
+hold_stop(unsigned int worker)
+{
+	hold_release(0);
+	rte_eal_wait_lcore(worker);
+	rte_rcu_qsbr_thread_unregister(hold_qs, 0);
+}
+
+/*
+ * With an RCU QS variable, removed nodes wait until the reader reports a
+ * quiescent state. A reader that never does makes no update fail nor wait
+ * as long as the pool has free nodes.
+ */
+static int
+test_rcu(void)
+{
+	struct rte_fib6_rcu_config rcu6 = { .mode = RTE_FIB6_QSBR_MODE_SYNC + 1 };
+	struct rte_fib_rcu_config rcu = { .mode = RTE_FIB_QSBR_MODE_SYNC + 1 };
+	unsigned int i, round, worker;
+	uint8_t key[KEY_MAX] = {10};
+	struct pctrie_audit audit;
+	struct tfib f, f6;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 24, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+
+	/* nodes removed before a reader is declared are free at once */
+	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 32, 1), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_del(&f, key, 32), "delete failed");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EINVAL,
+			  "unknown RCU mode accepted");
+	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_rcu6", true, 16, POOL_SIZE,
+					DEF_NH), "FIB create failed");
+	rcu6.v = rcu.v;
+	TEST_ASSERT_EQUAL(rte_fib6_rcu_qsbr_add(f6.fib, &rcu6), -EINVAL,
+			  "unknown RCU mode accepted");
+	tfib_free(&f6);
+	rcu.mode = RTE_FIB_QSBR_MODE_DQ;
+	TEST_ASSERT_SUCCESS(rte_fib_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "node waiting without a reader");
+	TEST_ASSERT_EQUAL(rte_fib_rcu_qsbr_add(f.fib, &rcu), -EEXIST,
+			  "RCU added twice");
+
+	for (round = 0; round < 500; round++) {
+		for (i = 0; i < 8; i++) {
+			key[3] = i;
+			TEST_ASSERT_SUCCESS(tfib_add(&f, key, 32, 1), "add failed");
+		}
+
+		for (i = 0; i < 8; i++) {
+			key[3] = i;
+			TEST_ASSERT_SUCCESS(tfib_del(&f, key, 32), "delete failed");
+		}
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_groups + audit.nb_skips, 0, "nodes still in the table");
+	TEST_ASSERT(audit.nb_waiting >= 500, "only %" PRIu64 " nodes wait for the reader",
+		    audit.nb_waiting);
+
+	hold_stop(worker);
+	key[3] = 0;
+	TEST_ASSERT_SUCCESS(tfib_add(&f, key, 32, 1), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "nodes not taken back after a grace period");
+
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * In blocking mode every update waits for the readers: with none online, a
+ * removed node is free as soon as the update returns.
+ */
+static int
+test_rcu_sync(void)
+{
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_SYNC };
+	const struct route a = route("20010db8aa00", 48, 1);
+	const struct route b = route("20010db8aa80", 48, 2);
+	struct pctrie_audit audit;
+	unsigned int worker;
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &a), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &b), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "node waiting after a blocking add");
+
+	/* the delete removes the group of a and b, and waits for the reader */
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		tfib_free(&f);
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	hold_release(100);
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &a), "delete failed");
+	TEST_ASSERT(hold_is_offline(), "the delete did not wait for the reader");
+	hold_stop(worker);
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &b), "delete failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "node waiting after a blocking delete");
+	TEST_ASSERT_EQUAL(audit.nb_groups + audit.nb_skips, 0, "nodes left");
+
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * When the pool is empty but removed nodes wait for readers that are gone,
+ * an add takes them back instead of failing.
+ */
+static int
+test_rcu_pool_exhausted(void)
+{
+	struct rte_fib_rcu_config rcu = { .mode = RTE_FIB_QSBR_MODE_DQ };
+	uint8_t key[KEY_MAX] = {20, 0, 7, 7};
+	unsigned int lone, again, i, worker;
+	struct pctrie_audit audit;
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_exhausted", false, 24,
+					RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+
+	for (lone = 0; lone < LONE_MAX; lone++) {
+		key_set_index(key, 20, lone);
+		ret = tfib_add(&f, key, 32, 3);
+		if (ret != 0)
+			break;
+	}
+
+	TEST_ASSERT_EQUAL(ret, -ENOSPC, "add %u: %d instead of -ENOSPC", lone, ret);
+
+	/* every skip now waits for the reader, which never reports */
+	for (i = 0; i < lone; i++) {
+		key_set_index(key, 20, i);
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 32), "delete failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, lone, "%" PRIu64 " nodes waiting", audit.nb_waiting);
+
+	/* the adds take the skips that wait, after the reader goes offline */
+	hold_release(100);
+	for (again = 0; again < lone; again++) {
+		key_set_index(key, 20, again);
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 32, 3),
+				    "add %u refused although nodes only wait", again);
+	}
+
+	TEST_ASSERT(hold_is_offline(), "a node was taken while the reader was online");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+
+	hold_stop(worker);
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * A delete that merges two skips, with a pool at its limit where one skip
+ * is free and the others wait for the reader: the delete waits for the
+ * reader to go offline rather than take a skip that is not free.
+ */
+static int
+test_rcu_short_delete(void)
+{
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	/* b splits the skip of a; c1 and c2 make a group */
+	const struct route c1 = route("3100000001", 40, 3);
+	const struct route c2 = route("3100000002", 40, 4);
+	const struct route a = route("3000010101", 40, 1);
+	const struct route b = route("3000010201", 40, 2);
+	unsigned int lone, i, worker;
+	uint8_t key[KEY_MAX] = {0};
+	struct pctrie_audit audit;
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, RTE_FIB_PCTRIE_MIN_SIZE,
+					DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &c1), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &c2), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &a), "add failed");
+
+	/* lone /128 routes, one skip each, until no chunk of skips can be taken */
+	key[15] = 1;
+	for (lone = 0; lone < LONE_MAX; lone++) {
+		key_set_index(key, 0x40, lone);
+		ret = tfib_add(&f, key, 128, 5);
+		if (ret != 0)
+			break;
+	}
+
+	TEST_ASSERT_EQUAL(ret, -ENOSPC, "add %u: %d instead of -ENOSPC", lone, ret);
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_free_skips, 4, "%" PRIu64 " free skips, not one per group + 3",
+			  audit.nb_free_skips);
+
+	/* from now on, the removed skips wait for the reader */
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+	for (i = 0; i < 3; i++) {
+		key_set_index(key, 0x40, i);
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 128), "delete failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &b), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_free_skips, 1, "%" PRIu64 " free skips", audit.nb_free_skips);
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 4, "%" PRIu64 " nodes waiting", audit.nb_waiting);
+
+	/* deleting b takes two skips */
+	hold_release(100);
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &b), "delete failed");
+	TEST_ASSERT(hold_is_offline(), "a skip was taken while the reader was online");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, b.key), DEF_NH, "deleted route visible");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, a.key), 1, "route lost");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+
+	hold_stop(worker);
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/* The key of the lone /128 route i under 5000::/8, also the key of its /64. */
+static void
+lone_key(uint8_t *key, unsigned int i)
+{
+	memset(key, 0, KEY_MAX);
+	key[0] = 0x50;
+	key[1] = i;
+	key[15] = 1;
+}
+
+/*
+ * Add lone /128 routes, each with a /64 that ends inside its skip and is
+ * deleted, until the pool has 2 free wide skips: the wide skips the /64 take
+ * and give back wait for the reader. *lone counts the /128.
+ */
+static int
+wide_skips_wait(struct tfib *f, unsigned int *lone)
+{
+	struct pctrie_audit audit;
+	uint8_t key[KEY_MAX];
+
+	for (;;) {
+		TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "audit failed");
+		if (audit.nb_free_wide_skips <= 2)
+			break;
+
+		TEST_ASSERT(*lone < BYTE_VALUES, "%" PRIu64 " free wide skips left",
+			    audit.nb_free_wide_skips);
+		lone_key(key, (*lone)++);
+		TEST_ASSERT_SUCCESS(tfib_add(f, key, 128, 5), "add failed");
+		TEST_ASSERT_SUCCESS(tfib_add(f, key, 64, 6), "add failed");
+		TEST_ASSERT_SUCCESS(tfib_del(f, key, 64), "delete failed");
+	}
+
+	TEST_ASSERT_EQUAL(audit.nb_free_wide_skips, 2, "%" PRIu64 " free wide skips",
+			  audit.nb_free_wide_skips);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * Updates that take more wide skips than are free, the others waiting for
+ * the reader: a delete that merges two wide skips, and adds of routes that
+ * end inside a skip, one wide skip each, make free the wide skips they take.
+ */
+static int
+test_rcu_short_wide(void)
+{
+	/* a group between two wide skips, and b on its other branch */
+	const struct route r[] = {
+		route("60001122", 32, 1),
+		route("6000112233445566778899aa", 96, 2),
+		route("6000112233445566778899aabbccddee", 128, 3),
+	};
+	const struct route b = route("6000112233447766778899aabbccddee", 128, 4);
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	unsigned int lone = 0, i, worker;
+	struct pctrie_audit audit;
+	uint8_t key[3][KEY_MAX];
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+	for (i = 0; i < RTE_DIM(r); i++)
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r[i]), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &b), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_wide_skips, 2, "%" PRIu64 " wide skips", audit.nb_wide_skips);
+
+	/* one wide skip left free, and deleting b takes two */
+	TEST_ASSERT_SUCCESS(wide_skips_wait(&f, &lone), "wide skips not waiting");
+	lone_key(key[0], lone++);
+	TEST_ASSERT_SUCCESS(tfib_add(&f, key[0], 128, 5), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add(&f, key[0], 64, 6), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &b), "delete failed");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, b.key), 1, "deleted route visible");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, r[2].key), 3, "route lost");
+
+	/* three /64 that end inside a skip, after their /128 */
+	TEST_ASSERT_SUCCESS(wide_skips_wait(&f, &lone), "wide skips not waiting");
+	for (i = 0; i < RTE_DIM(key); i++) {
+		lone_key(key[i], lone++);
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key[i], 128, 5), "add failed");
+	}
+
+	for (i = 0; i < RTE_DIM(key); i++)
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key[i], 64, 6), "add failed");
+
+	key[0][15] = 2;
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, key[0]), 6, "/64 not added");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+
+	hold_stop(worker);
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * A reader thread looks up addresses of stable routes while the writer adds
+ * and deletes routes that split and merge the nodes on their paths: it must
+ * always get the next hops of the stable routes. It looks them up in one
+ * bulk, whose walks end at different depths.
+ */
+#define READER_UPDATES  30000
+#define READER_PROBES   32
+
+static struct tfib reader_fib;
+static struct rte_rcu_qsbr *reader_qs;
+static struct rte_ipv6_addr reader_probe[READER_PROBES];
+static uint32_t reader_probe4[READER_PROBES];
+static uint64_t reader_want[READER_PROBES];
+static RTE_ATOMIC(bool) reader_stop;
+static RTE_ATOMIC(uint64_t) reader_errors;
+static RTE_ATOMIC(uint64_t) reader_lookups;
+
+static int
+reader_main(void *arg)
+{
+	uint64_t nh[READER_PROBES];
+	unsigned int i;
+
+	RTE_SET_USED(arg);
+	rte_rcu_qsbr_thread_register(reader_qs, 0);
+	rte_rcu_qsbr_thread_online(reader_qs, 0);
+	while (!rte_atomic_load_explicit(&reader_stop, rte_memory_order_relaxed)) {
+		if (reader_fib.v6)
+			rte_fib6_lookup_bulk(reader_fib.fib, reader_probe, nh, READER_PROBES);
+		else
+			rte_fib_lookup_bulk(reader_fib.fib, reader_probe4, nh, READER_PROBES);
+
+		for (i = 0; i < READER_PROBES; i++) {
+			if (nh[i] != reader_want[i]) {
+				rte_atomic_fetch_add_explicit(&reader_errors, 1,
+							      rte_memory_order_relaxed);
+				break;
+			}
+		}
+
+		rte_atomic_fetch_add_explicit(&reader_lookups, 1,
+					      rte_memory_order_relaxed);
+		rte_rcu_qsbr_quiescent(reader_qs, 0);
+	}
+
+	rte_rcu_qsbr_thread_offline(reader_qs, 0);
+	rte_rcu_qsbr_thread_unregister(reader_qs, 0);
+
+	return 0;
+}
+
+/* The addresses the reader looks up, in the stable routes, and the next hops it must get. */
+static void
+reader_set_probes(const struct route *stable, unsigned int nb_stable)
+{
+	unsigned int i;
+
+	for (i = 0; i < READER_PROBES; i++) {
+		const struct route *r = &stable[i % nb_stable];
+		uint8_t key[KEY_MAX];
+
+		memcpy(key, r->key, KEY_MAX);
+		if (r->len < CHAR_BIT * reader_fib.key_len)
+			key[reader_fib.key_len - 1] = i;
+
+		memcpy(reader_probe[i].a, key, KEY_MAX);
+		reader_probe4[i] = to_ip4(key);
+		reader_want[i] = r->nh;
+	}
+}
+
+/* Start the reader on a worker lcore. */
+static int
+reader_start(unsigned int worker)
+{
+	rte_atomic_store_explicit(&reader_stop, false, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&reader_errors, 0, rte_memory_order_relaxed);
+	rte_atomic_store_explicit(&reader_lookups, 0, rte_memory_order_relaxed);
+	TEST_ASSERT_SUCCESS(rte_eal_remote_launch(reader_main, NULL, worker),
+			    "reader launch failed");
+
+	return TEST_SUCCESS;
+}
+
+/* Stop the reader, then check that it ran and always got the next hops it wanted. */
+static int
+reader_finish(unsigned int worker)
+{
+	/* the reader stops before any check can return */
+	rte_atomic_store_explicit(&reader_stop, true, rte_memory_order_relaxed);
+	rte_eal_wait_lcore(worker);
+
+	TEST_ASSERT(rte_atomic_load_explicit(&reader_lookups, rte_memory_order_relaxed) > 0,
+		    "the reader did not run");
+	TEST_ASSERT_EQUAL(rte_atomic_load_explicit(&reader_errors, rte_memory_order_relaxed), 0,
+			  "the reader got a wrong next hop");
+
+	return TEST_SUCCESS;
+}
+
+static int
+rcu_reader(bool v6, uint8_t root_bits, const struct route *stable,
+	   unsigned int nb_stable, struct route *churn, unsigned int nb_churn)
+{
+	struct rte_fib6_rcu_config rcu6 = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	struct rte_fib_rcu_config rcu4 = { .mode = RTE_FIB_QSBR_MODE_DQ };
+	unsigned int worker = rte_get_next_lcore(-1, 1, 0);
+	unsigned int i;
+	int ret;
+
+	if (worker == RTE_MAX_LCORE) {
+		printf("Not enough lcores for the reader, skipping\n");
+		return TEST_SKIPPED;
+	}
+
+	reader_qs = qs_create();
+	TEST_ASSERT_NOT_NULL(reader_qs, "no memory");
+	rcu4.v = reader_qs;
+	rcu6.v = reader_qs;
+	TEST_ASSERT_SUCCESS(tfib_create(&reader_fib, "pctrie_reader", v6, root_bits,
+					POOL_SIZE, DEF_NH), "FIB create failed");
+	ret = v6 ? rte_fib6_rcu_qsbr_add(reader_fib.fib, &rcu6) :
+		   rte_fib_rcu_qsbr_add(reader_fib.fib, &rcu4);
+	TEST_ASSERT_SUCCESS(ret, "RCU add failed");
+	for (i = 0; i < nb_stable; i++)
+		TEST_ASSERT_SUCCESS(tfib_add_route(&reader_fib, &stable[i]),
+				    "add failed");
+
+	reader_set_probes(stable, nb_stable);
+	TEST_ASSERT_SUCCESS(reader_start(worker), "reader not started");
+
+	rte_srand(RAND_SEED);
+	for (i = 0; i < READER_UPDATES && ret == 0; i++) {
+		struct route *r = &churn[rte_rand() % nb_churn];
+
+		if (!r->in)
+			ret = tfib_add_route(&reader_fib, r);
+		else
+			ret = tfib_del_route(&reader_fib, r);
+
+		r->in = !r->in;
+	}
+
+	TEST_ASSERT_SUCCESS(reader_finish(worker), "the reader failed");
+	TEST_ASSERT_SUCCESS(ret, "update failed: %d", ret);
+	TEST_ASSERT_SUCCESS(tfib_audit(&reader_fib, NULL), "audit failed");
+	tfib_free(&reader_fib);
+	rte_free(reader_qs);
+
+	return TEST_SUCCESS;
+}
+
+static int
+test_rcu_reader(void)
+{
+	const struct route stable[] = {
+		route("20010db8111122223333", 80, 1),
+		route("3fff", 16, 3),
+		route("20010db8111122223333555500000001", 128, 4),
+	};
+
+	/* none of them is longer than a stable route on the probed addresses */
+	struct route churn[] = {
+		route("20010db81111", 48, 2),
+		route("20010db81110", 44, 2),
+		route("20010db811f0", 44, 2),
+		route("20010db8111122223330", 76, 2),
+		route("20010db81111222233f0", 76, 2),
+		route("20010c", 22, 2),
+		route("20010db811112299", 64, 2),
+		route("20010db811112299000000000001", 112, 2),
+		route("2001ff", 24, 2),
+		route("20010db8111122223344", 80, 2),
+		route("20010db8111122223333aaaa", 96, 2),
+		route("2001", 16, 2),
+		route("", 0, 2),
+	};
+
+	return rcu_reader(true, 16, stable, RTE_DIM(stable), churn, RTE_DIM(churn));
+}
+
+static int
+test_rcu_reader_ip4(void)
+{
+	const struct route stable[] = {
+		route("0a010203", 32, 1),
+		route("0a02", 16, 3),
+		route("0b", 8, 4),
+	};
+
+	/* none of them is longer than a stable route on the probed addresses */
+	struct route churn[] = {
+		route("0a0102", 24, 2),
+		route("0a010200", 25, 2),
+		route("0a010280", 25, 2),
+		route("0a010202", 32, 2),
+		route("0a01", 16, 2),
+		route("0a0180", 17, 2),
+		route("0a00", 9, 2),
+		route("0a0280", 17, 2),
+		route("0a03", 16, 2),
+		route("0b80", 9, 2),
+		route("", 0, 2),
+	};
+	int ret;
+
+	ret = rcu_reader(false, 8, stable, RTE_DIM(stable), churn, RTE_DIM(churn));
+	if (ret != TEST_SUCCESS)
+		return ret;
+
+	for (unsigned int i = 0; i < RTE_DIM(churn); i++)
+		churn[i].in = false;
+
+	return rcu_reader(false, 16, stable, RTE_DIM(stable), churn, RTE_DIM(churn));
 }
 
 /*
@@ -1894,6 +2576,13 @@ static struct unit_test_suite fib_pctrie_tests = {
 		TEST_CASE(test_full_pool),
 		TEST_CASE(test_full_pool_groups),
 		TEST_CASE(test_del_groups_to_skips),
+		TEST_CASE(test_rcu),
+		TEST_CASE(test_rcu_sync),
+		TEST_CASE(test_rcu_pool_exhausted),
+		TEST_CASE(test_rcu_short_delete),
+		TEST_CASE(test_rcu_short_wide),
+		TEST_CASE(test_rcu_reader),
+		TEST_CASE(test_rcu_reader_ip4),
 		TEST_CASE(test_defaults),
 		TEST_CASE(test_pool_grow),
 		TEST_CASE(test_short_routes),

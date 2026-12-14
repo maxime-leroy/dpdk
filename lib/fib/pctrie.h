@@ -18,6 +18,7 @@
 #include <rte_common.h>
 #include <rte_compat.h>
 #include <rte_ip6.h>
+#include <rte_rcu_qsbr.h>
 #include <rte_stdatomic.h>
 
 #include "fib_chunks.h"
@@ -115,9 +116,17 @@
 
 typedef RTE_ATOMIC(uint64_t) pctrie_slot_t;
 
-/* Start of every kind of node, through which the writer reaches a node of any kind. */
+/*
+ * Start of every kind of node, through which the writer reaches a node of
+ * any kind. No lookup reads it: link is written while lookups may still go
+ * through the node.
+ */
 struct pctrie_node {
-	struct fib_chunk_obj free;      /* used by the chunk allocator */
+	/* at the start of the node: its first bytes chain it in one list or the other */
+	union {
+		struct fib_chunk_obj free;              /* free: by the chunk allocator */
+		struct rte_rcu_qsbr_list_node link;     /* removed: waiting for the lookups */
+	};
 	uint32_t chunk;                 /* index of its chunk in the pool */
 	uint8_t kind;                   /* PCTRIE_K_GROUP, PCTRIE_K_SKIP or PCTRIE_K_WIDE_SKIP */
 	uint8_t nb_bytes;               /* skip: number of skipped bytes */
@@ -160,6 +169,7 @@ enum {
 
 /* Counts of the nodes of one kind. */
 struct pctrie_node_counts {
+	uint64_t nb_waiting;    /* removed, waiting for the lookups */
 	uint64_t nb_all;        /* in the table of all its routes, wide skips as skips */
 };
 
@@ -173,6 +183,10 @@ struct pctrie_pool {
 	 * with longer routes below them
 	 */
 	uint64_t nb_inner_ends;
+	/* removed nodes, waiting for the lookups */
+	struct rte_rcu_qsbr_list wait;
+	struct rte_rcu_qsbr *v; /* the lookups to wait for, NULL: none */
+	bool rcu_sync;          /* each update waits for the lookups */
 };
 
 struct pctrie_tbl {
@@ -399,6 +413,9 @@ void
 pctrie_free(void *dp);
 
 int
+pctrie_rcu_qsbr_add(struct pctrie_tbl *t, struct rte_rcu_qsbr *v, bool sync);
+
+int
 pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size);
 
 void
@@ -415,6 +432,15 @@ pctrie_pool_retire(struct pctrie_pool *p, void *node);
 
 int
 pctrie_pool_reserve(struct pctrie_pool *p);
+
+void
+pctrie_pool_update_begin(struct pctrie_pool *p);
+
+void
+pctrie_pool_update_end(struct pctrie_pool *p);
+
+int
+pctrie_pool_rcu_qsbr_add(struct pctrie_pool *p, struct rte_rcu_qsbr *v, bool sync);
 
 void
 pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t nh);
@@ -450,6 +476,7 @@ struct pctrie_audit {
 	uint64_t nb_groups;             /* groups in the table */
 	uint64_t nb_skips;              /* skips in the table, wide ones included */
 	uint64_t nb_wide_skips;         /* wide skips in the table */
+	uint64_t nb_waiting;            /* removed nodes waiting for the lookups */
 	uint64_t nb_free_groups;        /* groups that can be taken at once */
 	uint64_t nb_free_skips;         /* skips that can be taken at once */
 	uint64_t nb_free_wide_skips;    /* wide skips that can be taken at once */

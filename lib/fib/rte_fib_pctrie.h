@@ -11,8 +11,14 @@
  * Configuration of the path-compressed trie FIB types
  * (RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE).
  *
- * No lookup may run on such a FIB while it is updated: a node removed by an
- * update is free again at once, and may be reused.
+ * Lookups may run while such a FIB is updated only if an RCU QSBR variable
+ * is attached to it with rte_fib_rcu_qsbr_add() or rte_fib6_rcu_qsbr_add():
+ * without one, a node removed by an update is free again at once, and may
+ * be reused.
+ * An update may wait for the readers, whatever the RCU mode: the thread that
+ * updates a FIB must not be an online reader of its RCU QSBR variable.
+ * The dq_size, reclaim_thd and reclaim_max fields of the RCU configuration
+ * are not used.
  */
 
 #include <stdint.h>

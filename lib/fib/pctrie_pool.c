@@ -3,6 +3,7 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include <rte_common.h>
@@ -17,6 +18,13 @@
 #define MAX_SKIPS_PER_ADD       3
 #define MAX_WIDE_SKIPS_PER_ADD  2
 
+/* The free nodes of that kind. */
+static inline uint64_t
+pool_free_count(const struct pctrie_pool *p, unsigned int kind)
+{
+	return fib_chunks_free_obj_count(&p->allocs[kind]);
+}
+
 /* A node no lookup can reach is free again at once. */
 void
 pctrie_pool_put(struct pctrie_pool *p, void *node)
@@ -24,25 +32,6 @@ pctrie_pool_put(struct pctrie_pool *p, void *node)
 	struct pctrie_node *hdr = node;
 
 	fib_chunks_put(&p->allocs[hdr->kind], &hdr->free, hdr->chunk);
-}
-
-/* A free node of that kind. */
-void *
-pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
-{
-	struct fib_chunk_obj *obj;
-	struct pctrie_node *node;
-	uint32_t chunk;
-
-	obj = fib_chunks_get(&p->allocs[kind], &chunk);
-
-	/* the pool owns pool_min_node_count() nodes of each kind */
-	RTE_VERIFY(obj != NULL);
-	node = container_of(obj, struct pctrie_node, free);
-	node->chunk = chunk;
-	node->kind = kind;
-
-	return node;
 }
 
 /* The bytes of the chunks the pool holds. */
@@ -73,16 +62,79 @@ pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
 	return fib_chunks_alloc_chunk(&p->allocs[kind]);
 }
 
-/* A node out of the table is free again: no lookup runs during an update. */
-void
-pctrie_pool_retire(struct pctrie_pool *p, void *node)
+/*
+ * No node of that kind is free. Take back the nodes the lookups are done
+ * with, all the removed nodes without lookups, then take a chunk, and wait for
+ * the lookups only when no chunk can be taken: the pool owns
+ * pool_min_node_count() nodes of each kind, so waiting is then enough.
+ */
+static void
+pool_make_free(struct pctrie_pool *p, unsigned int kind)
 {
+	if (p->v == NULL)
+		rte_rcu_qsbr_list_drain(&p->wait);
+	else
+		rte_rcu_qsbr_list_reclaim(&p->wait);
+
+	if (pool_free_count(p, kind) != 0)
+		return;
+
+	if (pool_alloc_chunk(p, kind) != 0)
+		rte_rcu_qsbr_list_synchronize(&p->wait, RTE_QSBR_THRID_INVALID);
+}
+
+/* A free node of that kind. */
+void *
+pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
+{
+	struct fib_chunk_obj *obj;
+	struct pctrie_node *node;
+	uint32_t chunk;
+
+	obj = fib_chunks_get(&p->allocs[kind], &chunk);
+	if (unlikely(obj == NULL)) {
+		pool_make_free(p, kind);
+		obj = fib_chunks_get(&p->allocs[kind], &chunk);
+	}
+
+	/* the pool owns pool_min_node_count() nodes of each kind */
+	RTE_VERIFY(obj != NULL);
+	node = container_of(obj, struct pctrie_node, free);
+	node->chunk = chunk;
+	node->kind = kind;
+
+	return node;
+}
+
+/* A node removed from the table has waited long enough: it is free again. */
+static void
+node_free_cb(void *arg, struct rte_rcu_qsbr_list_node *link)
+{
+	struct pctrie_node *node = container_of(link, struct pctrie_node, link);
+	struct pctrie_pool *p = arg;
+
+	p->counts[pctrie_node_kind(node)].nb_waiting--;
 	pctrie_pool_put(p, node);
 }
 
 /*
- * The fewest nodes of that kind the pool must own, free or in the table, so
- * that no delete and no next hop change ever lacks one.
+ * Give a node back once it is out of the table: lookups may still be going
+ * through it, so it only becomes free after they are done.
+ */
+void
+pctrie_pool_retire(struct pctrie_pool *p, void *node)
+{
+	struct pctrie_node_counts *counts = &p->counts[pctrie_node_kind(node)];
+	struct pctrie_node *hdr = node;
+
+	counts->nb_waiting++;
+	rte_rcu_qsbr_list_add(&p->wait, &hdr->link);
+}
+
+/*
+ * The fewest nodes of that kind the pool must own, free, in the table or
+ * waiting for the lookups, so that no delete and no next hop change ever
+ * lacks one.
  *
  * Deletes leave a subset of the routes. Whatever the subset, its table never
  * has more:
@@ -147,6 +199,46 @@ pctrie_pool_reserve(struct pctrie_pool *p)
 	return 0;
 }
 
+/* Before an update: take back the nodes the lookups are done with. */
+void
+pctrie_pool_update_begin(struct pctrie_pool *p)
+{
+	rte_rcu_qsbr_list_reclaim(&p->wait);
+}
+
+/*
+ * After an update: the nodes it removed wait for the lookups together, and are
+ * free at once when no lookup is declared or when the FIB waits for its
+ * lookups.
+ */
+void
+pctrie_pool_update_end(struct pctrie_pool *p)
+{
+	if (p->v == NULL || p->rcu_sync)
+		rte_rcu_qsbr_list_synchronize(&p->wait, RTE_QSBR_THRID_INVALID);
+	else
+		rte_rcu_qsbr_list_seal(&p->wait);
+}
+
+/* From now on, the removed nodes wait for the lookups of v. */
+int
+pctrie_pool_rcu_qsbr_add(struct pctrie_pool *p, struct rte_rcu_qsbr *v, bool sync)
+{
+	if (v == NULL)
+		return -EINVAL;
+
+	if (p->v != NULL)
+		return -EEXIST;
+
+	/* no lookup was declared so far: the removed nodes are free */
+	rte_rcu_qsbr_list_synchronize(&p->wait, RTE_QSBR_THRID_INVALID);
+	rte_rcu_qsbr_list_init(&p->wait, v, node_free_cb, p);
+	p->v = v;
+	p->rcu_sync = sync;
+
+	return 0;
+}
+
 /*
  * An empty pool of at most max_size bytes of chunks, 0 for no limit, in the
  * memory of that socket.
@@ -193,6 +285,7 @@ pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size)
 	}
 
 	p->max_size = max_size;
+	rte_rcu_qsbr_list_init(&p->wait, NULL, node_free_cb, p);
 
 	return 0;
 }
@@ -203,6 +296,7 @@ pctrie_pool_free(struct pctrie_pool *p)
 {
 	unsigned int kind;
 
+	rte_rcu_qsbr_list_drain(&p->wait);
 	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
 		fib_chunks_free(&p->allocs[kind]);
 }
