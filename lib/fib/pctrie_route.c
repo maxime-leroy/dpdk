@@ -25,7 +25,9 @@
 /*
  * Routes.
  *
- * The RIB of the FIB holds the routes of the table.
+ * The RIB of the FIB holds all the routes. A route that has the next hop of
+ * its covering route is hidden: it is not written to the table, since the
+ * lookups find that next hop above it. The table holds the visible routes.
  */
 
 /* The RIB of a FIB, used through keys of address bytes in network order. */
@@ -35,7 +37,7 @@ struct rib {
 };
 
 struct route {
-	void *node;
+	void *node;     /* NULL: no route */
 	uint8_t key[PCTRIE_KEY_MAX];
 	uint8_t len;
 	uint64_t nh;
@@ -136,8 +138,10 @@ rib_parent(const struct rib *r, void *node, struct route *parent)
 	void *p = r->v6 == NULL ? (void *)rte_rib_lookup_parent(node) :
 		  (void *)rte_rib6_lookup_parent(node);
 
-	if (p == NULL)
+	if (p == NULL) {
+		parent->node = NULL;
 		return false;
+	}
 
 	rib_route(r, p, parent);
 
@@ -228,8 +232,7 @@ rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned i
 }
 
 /*
- * Counting the nodes of the table from the RIB, before an update writes it:
- * the pool then owns the nodes the update takes, and its writes never fail.
+ * Counting the nodes of the table that would hold all the routes.
  *
  * Take the routes within a slot that are strictly longer than its depth (a
  * multiple of 8, from the root bits on). With none, the slot is a leaf. If
@@ -419,16 +422,15 @@ is_inner_end(const struct pctrie_tbl *t, const struct rib *r, const struct route
  * routes below it, else its parent when rt is all the parent has below it.
  */
 static uint64_t
-inner_ends_count(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
+inner_ends_count(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+		 const struct route *parent)
 {
-	struct route parent;
-
 	if (rt->len != PCTRIE_LEVEL_BITS * t->key_len && rib_next_child(r, rt, NULL) != NULL)
 		return is_inner_len(t, rt->len);
 
-	return rib_parent(r, rt->node, &parent) && is_inner_len(t, parent.len) &&
-	       rib_next_child(r, &parent, NULL) == rt->node &&
-	       rib_next_child(r, &parent, rt->node) == NULL;
+	return parent->node != NULL && is_inner_len(t, parent->len) &&
+	       rib_next_child(r, parent, NULL) == rt->node &&
+	       rib_next_child(r, parent, rt->node) == NULL;
 }
 
 /*
@@ -479,16 +481,118 @@ all_nodes_update(struct pctrie_tbl *t, const int64_t nb_more[PCTRIE_NB_KINDS], i
 		t->pool.counts[kind].nb_all += sign * nb_more[kind];
 }
 
-/* Return the leaf of the route above a route, or of the default. */
-static uint64_t
-leaf_above(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
-{
-	struct route parent;
+/*
+ * Hiding.
+ */
 
-	if (!rib_parent(r, rt->node, &parent))
+/* Tell whether a route of next hop nh is hidden by its cover, if it has one. */
+static bool
+is_hidden(const struct pctrie_tbl *t, const struct route *cover, uint64_t nh)
+{
+	return t->hide && cover->node != NULL && cover->nh == nh;
+}
+
+/* Return the leaf of the first visible route from the parent of a route up, or of the default. */
+static uint64_t
+visible_leaf(const struct pctrie_tbl *t, const struct rib *r, const struct route *parent)
+{
+	struct route visible, above;
+
+	if (parent->node == NULL)
 		return PCTRIE_LEAF(t->def_nh, PCTRIE_NO_ROUTE);
 
-	return PCTRIE_LEAF(parent.nh, parent.len);
+	/* a hidden route has the next hop of the route above it */
+	visible = *parent;
+	while (t->hide && rib_parent(r, visible.node, &above) && above.nh == visible.nh)
+		visible = above;
+
+	return PCTRIE_LEAF(visible.nh, visible.len);
+}
+
+/*
+ * The children of a route are covered by before, then by after. Write the
+ * children it stops hiding. This is done before the change itself, while the
+ * lookups still find their next hop above them, so that it changes nothing
+ * for them. Return how many children it starts hiding.
+ */
+static uint32_t
+children_show(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	      const struct route *before, const struct route *after)
+{
+	uint32_t nb_to_hide = 0;
+	struct route child;
+	void *node;
+
+	/* a host route has no children */
+	if (!t->hide || rt->len == PCTRIE_LEVEL_BITS * t->key_len)
+		return 0;
+
+	/* the callers leave out the changes that keep the next hop of the cover */
+	RTE_ASSERT(before->node == NULL || after->node == NULL || before->nh != after->nh);
+	for (node = rib_next_child(r, rt, NULL); node != NULL;
+	     node = rib_next_child(r, rt, node)) {
+		rib_route(r, node, &child);
+		if (is_hidden(t, before, child.nh))
+			pctrie_add(t, child.key, child.len, child.nh);
+		else if (is_hidden(t, after, child.nh))
+			nb_to_hide++;
+	}
+
+	return nb_to_hide;
+}
+
+/*
+ * Remove the children it starts hiding, after the change, once the lookups
+ * find their next hop above them: leaf is the leaf of that route above. The
+ * walk stops once nb_to_hide children are removed.
+ */
+static void
+children_hide(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	      const struct route *after, uint64_t leaf, uint32_t nb_to_hide)
+{
+	struct route child;
+	void *node;
+
+	if (nb_to_hide == 0)
+		return;
+
+	for (node = rib_next_child(r, rt, NULL); node != NULL;
+	     node = rib_next_child(r, rt, node)) {
+		rib_route(r, node, &child);
+		/* a child it hides was visible: no child is hidden before and after */
+		if (!is_hidden(t, after, child.nh))
+			continue;
+
+		pctrie_del(t, child.key, child.len, leaf);
+		nb_to_hide--;
+		if (nb_to_hide == 0)
+			break;
+	}
+}
+
+static void
+route_change(struct pctrie_tbl *t, const struct rib *r, const struct route *rt,
+	     uint64_t nh)
+{
+	struct route changed = *rt;
+	struct route parent;
+	uint32_t nb_to_hide;
+	uint64_t leaf;
+
+	changed.nh = nh;
+	nb_to_hide = children_show(t, r, rt, rt, &changed);
+	rib_set_nh(r, rt->node, nh);
+	rib_parent(r, rt->node, &parent);
+	if (is_hidden(t, &parent, nh)) {
+		/* the next hop changes: the old one was not the one of the cover */
+		leaf = visible_leaf(t, r, &parent);
+		pctrie_del(t, rt->key, rt->len, leaf);
+	} else {
+		leaf = PCTRIE_LEAF(nh, rt->len);
+		pctrie_add(t, rt->key, rt->len, nh);
+	}
+
+	children_hide(t, r, rt, &changed, leaf, nb_to_hide);
 }
 
 /*
@@ -500,18 +604,17 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len, uint64_t nh)
 {
 	int64_t nb_more[PCTRIE_NB_KINDS];
+	struct route rt, parent;
 	uint64_t nb_inner_ends;
-	struct route rt;
+	uint32_t nb_to_hide;
 	void *node;
 	int ret;
 
 	node = rib_find(r, key, len);
 	if (node != NULL) {
 		rib_route(r, node, &rt);
-		if (rt.nh != nh) {
-			rib_set_nh(r, node, nh);
-			pctrie_add(t, key, len, nh);
-		}
+		if (rt.nh != nh)
+			route_change(t, r, &rt, nh);
 
 		return 0;
 	}
@@ -523,10 +626,11 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 
 	all_nodes_update(t, nb_more, 1);
 	rib_route(r, node, &rt);
-	nb_inner_ends = inner_ends_count(t, r, &rt);
+	rib_parent(r, node, &parent);
+	nb_inner_ends = inner_ends_count(t, r, &rt, &parent);
 	t->pool.nb_inner_ends += nb_inner_ends;
 
-	/* own the nodes of the route */
+	/* own the nodes this route may take one day, visible or not */
 	if (path_slot_count(t, len) != 0) {
 		ret = pctrie_pool_reserve(&t->pool);
 		if (ret != 0) {
@@ -537,7 +641,13 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 		}
 	}
 
+	/* a hidden route changes neither the table nor what its children show */
+	if (is_hidden(t, &parent, nh))
+		return 0;
+
+	nb_to_hide = children_show(t, r, &rt, &parent, &rt);
 	pctrie_add(t, key, len, nh);
+	children_hide(t, r, &rt, &rt, PCTRIE_LEAF(nh, len), nb_to_hide);
 
 	return 0;
 }
@@ -548,8 +658,10 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len)
 {
 	int64_t nb_more[PCTRIE_NB_KINDS];
+	struct route rt, parent;
 	uint64_t nb_inner_ends;
-	struct route rt;
+	uint32_t nb_to_hide;
+	uint64_t leaf;
 	void *node;
 
 	node = rib_find(r, key, len);
@@ -557,9 +669,16 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 		return -ENOENT;
 
 	rib_route(r, node, &rt);
-	pctrie_del(t, key, len, leaf_above(t, r, &rt));
+	/* a hidden route changes neither the table nor what its children show */
+	rib_parent(r, node, &parent);
+	if (!is_hidden(t, &parent, rt.nh)) {
+		leaf = visible_leaf(t, r, &parent);
+		nb_to_hide = children_show(t, r, &rt, &rt, &parent);
+		pctrie_del(t, key, len, leaf);
+		children_hide(t, r, &rt, &parent, leaf, nb_to_hide);
+	}
 
-	nb_inner_ends = inner_ends_count(t, r, &rt);
+	nb_inner_ends = inner_ends_count(t, r, &rt, &parent);
 	rib_remove(r, key, len);
 	count_path_nodes(t, r, key, len, nb_more);
 	all_nodes_update(t, nb_more, -1);

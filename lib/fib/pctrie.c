@@ -33,7 +33,7 @@ pctrie_create(const char *name, int socket_id,
 	if ((conf->max_size != 0 && conf->max_size < RTE_FIB_PCTRIE_MIN_SIZE) ||
 	    root_bits % PCTRIE_LEVEL_BITS != 0 ||
 	    root_bits > PCTRIE_ROOT_BITS_MAX ||
-	    conf->flags != 0 ||
+	    (conf->flags & ~RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION) != 0 ||
 	    conf->reserved[0] != 0 || conf->reserved[1] != 0 ||
 	    def_nh > PCTRIE_MAX_NH) {
 		rte_errno = EINVAL;
@@ -61,6 +61,7 @@ pctrie_create(const char *name, int socket_id,
 	t->root_bytes = root_bits / PCTRIE_LEVEL_BITS;
 	t->key_len = key_len;
 	t->def_nh = def_nh;
+	t->hide = (conf->flags & RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION) == 0;
 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
 		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
 

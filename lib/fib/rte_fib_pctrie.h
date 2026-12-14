@@ -26,12 +26,20 @@
 
 #include <stdint.h>
 
+#include <rte_bitops.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /** Smallest limit of rte_fib_pctrie_conf::max_size, in kB. */
 #define RTE_FIB_PCTRIE_MIN_SIZE 128
+
+/**
+ * Do not compress by next hop: write every route to the table, also a route
+ * with the next hop of its covering route, which is not written by default.
+ */
+#define RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION RTE_BIT32(0)
 
 /**
  * Configuration of a FIB of type RTE_FIB_PCTRIE or RTE_FIB6_PCTRIE: the
@@ -50,7 +58,7 @@ struct rte_fib_pctrie_conf {
 	 * heap. A limit keeps memory of that heap for its other users.
 	 */
 	uint32_t max_size;
-	/** No flag is defined yet: must be 0. */
+	/** RTE_FIB_PCTRIE_F_* flags, or 0. */
 	uint8_t flags;
 	/**
 	 * Number of address bits that index the root array: 8, 16 or 24, or 0

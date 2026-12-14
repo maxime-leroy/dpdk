@@ -69,7 +69,8 @@ New Features
   By default a FIB takes a root array of 128 MB,
   as the first level of DIR24_8 and TRIE with 8-byte next hops;
   ``root_bits`` brings it down to 512 KB or 2 KB.
-  A host route costs one 64-byte node instead of a chain of 256-entry groups.
+  A host route costs one 64-byte node instead of a chain of 256-entry groups,
+  and a route with the next hop of its covering route is not written.
   The memory of the nodes is taken when they are needed.
 
 

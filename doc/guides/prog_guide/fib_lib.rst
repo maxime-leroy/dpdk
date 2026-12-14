@@ -156,7 +156,13 @@ Every entry is 64 bits long and holds either a next hop
 or a pointer to a group or a skip.
 A next hop is written to every entry its route covers,
 so a lookup never goes back up.
-The shape of the structure only depends on the routes:
+A route that has the next hop of its covering route is not written:
+the lookups find that next hop above it.
+An update of the covering route takes longer
+when it shows or hides many routes.
+The flag ``RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION`` of the configuration
+turns this compression by next hop off: every route is written.
+The shape of the structure only depends on the routes written:
 it does not depend on the order of the updates.
 A /128 route alone below a root slot takes one skip of 64 bytes,
 where one group per byte would take 27 kB with a root of 24 bits.
@@ -171,7 +177,7 @@ whose zeroes give the defaults:
    A limit keeps memory of that heap for its other users.
 
 ``flags``
-   No flag is defined yet: it must be 0.
+   ``RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION`` writes every route, or 0.
 
 ``root_bits``
    The number of address bits indexing the root array: 8, 16 or 24,
@@ -183,13 +189,11 @@ about 33 KB, 16 KB and 3 KB, when nodes are needed,
 up to its limit if any, and keeps it.
 The limit counts the chunks of every kind, full or not:
 an add can fail with ``-ENOSPC`` while another kind has free nodes.
-The FIB owns the nodes of all its routes,
+The FIB owns the nodes that all its routes would take if none were hidden,
 a skip for each of their groups,
 and a group and a wide skip for each route that can end inside a skip,
-so that a delete never fails, though it may take nodes:
-a group left with one branch merges into a skip with the node next to it,
-a skip left with one byte becomes a group,
-and two skips merged around the end of a route make a wide skip.
+so that showing a hidden route never fails
+when its covering route goes or changes its next hop.
 An add leaves the FIB unchanged when the FIB cannot own
 the nodes of the new route and keep free, on top of them,
 the nodes of the largest add, 5 groups, 3 skips and 2 wide skips.
