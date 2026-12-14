@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <rte_bitset.h>
 #include <rte_common.h>
@@ -42,6 +43,7 @@ struct audit_ctx {
 
 #define DIGEST_MULT             UINT64_C(0x9e3779b97f4a7c15)
 #define DIGEST_SHIFT            29
+#define DIGEST_LEN_SHIFT        8
 
 static void
 audit_mix(struct audit_ctx *ctx, uint64_t v)
@@ -131,8 +133,12 @@ audit_leaf(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
 	audit_mix(ctx, e);
 }
 
+/*
+ * above: the bytes of the chain that the node of the slot goes on with, the
+ * groups with one branch right above it, or PCTRIE_SKIP_MIN_BYTES below a skip.
+ */
 static void
-audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth);
+audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth, unsigned int above);
 
 static void
 audit_slots(struct audit_ctx *ctx, const pctrie_slot_t *slots, uint32_t nb, unsigned int depth)
@@ -145,88 +151,229 @@ audit_slots(struct audit_ctx *ctx, const pctrie_slot_t *slots, uint32_t nb, unsi
 		if (PCTRIE_TAG(e) == PCTRIE_T_LEAF)
 			audit_leaf(ctx, e, depth);
 		else
-			audit_slot(ctx, e, depth);
+			audit_slot(ctx, e, depth, 0);
 	}
 }
 
 static void
-audit_group(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
+audit_group(struct audit_ctx *ctx, uint64_t e, unsigned int depth, unsigned int above)
 {
 	unsigned int key_bits = PCTRIE_LEVEL_BITS * ctx->t->key_len;
 	const struct pctrie_group *g = PCTRIE_PTR(e);
-	unsigned int nb_branches = 0;
+	unsigned int nb_branches = 0, branch = 0;
 	unsigned int i;
 
 	ctx->res.nb_groups++;
 	audit_mix(ctx, PCTRIE_T_GROUP);
 
 	/* the entry, and the node before it is read */
-	CHECK(ctx, PCTRIE_TAG(e) == PCTRIE_T_GROUP && audit_chunk(ctx, g, PCTRIE_K_GROUP),
+	CHECK(ctx, audit_chunk(ctx, g, PCTRIE_K_GROUP),
 	      "group at depth %u not in a chunk of groups", depth);
 	CHECK(ctx, depth + PCTRIE_LEVEL_BITS <= key_bits, "group at depth %u", depth);
+	CHECK(ctx, PCTRIE_BYTE(e) == 0,
+	      "group at depth %u with byte %u in its entry", depth, PCTRIE_BYTE(e));
 	if (ctx->failed)
 		return;
 
 	CHECK(ctx, audit_once(ctx, g, PCTRIE_K_GROUP), "group at depth %u reached twice", depth);
 
-	/* without a branch, a delete should have compacted it */
 	for (i = 0; i < RTE_DIM(g->slots); i++) {
-		if (pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
-			nb_branches++;
+		if (!pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
+			continue;
+
+		nb_branches++;
+		branch = i;
 	}
 
-	CHECK(ctx, nb_branches >= 1, "group at depth %u with no branch: should be a leaf",
-	      depth);
+	CHECK(ctx, nb_branches != 0, "group at depth %u without a branch: should be a leaf", depth);
+	if (nb_branches != 1) {
+		audit_slots(ctx, g->slots, RTE_DIM(g->slots), depth + PCTRIE_LEVEL_BITS);
+		return;
+	}
 
-	audit_slots(ctx, g->slots, RTE_DIM(g->slots), depth + PCTRIE_LEVEL_BITS);
+	/* one branch: a byte of a chain too short for a skip, the other slots hold one leaf */
+	CHECK(ctx, above + 1 < PCTRIE_SKIP_MIN_BYTES,
+	      "group at depth %u with one branch, byte %u of a chain: should be in a skip",
+	      depth, above + 1);
+	CHECK(ctx, !PCTRIE_IS_SKIP(pctrie_load(&g->slots[branch])),
+	      "group at depth %u with one branch not merged with the skip below", depth);
+	for (i = 0; i < RTE_DIM(g->slots) && !ctx->failed; i++) {
+		if (i == branch)
+			continue;
+
+		CHECK(ctx, pctrie_load(&g->slots[i]) == pctrie_load(&g->slots[branch ^ 1]),
+		      "group at depth %u with one branch: several leaves in its other slots",
+		      depth);
+		audit_leaf(ctx, pctrie_load(&g->slots[i]), depth + PCTRIE_LEVEL_BITS);
+	}
+
+	e = pctrie_load(&g->slots[branch]);
+	if (PCTRIE_TAG(e) == PCTRIE_T_LEAF)
+		audit_leaf(ctx, e, depth + PCTRIE_LEVEL_BITS);
+	else
+		audit_slot(ctx, e, depth + PCTRIE_LEVEL_BITS, above + 1);
 }
 
 static void
-audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth)
+audit_skip(struct audit_ctx *ctx, uint64_t e, unsigned int depth, unsigned int above)
+{
+	unsigned int key_bits = PCTRIE_LEVEL_BITS * ctx->t->key_len;
+	const struct pctrie_skip *s = PCTRIE_PTR(e);
+	unsigned int end = depth + PCTRIE_LEVEL_BITS * s->hdr.nb_bytes;
+	uint8_t pattern[PCTRIE_KEY_MAX], mask[PCTRIE_KEY_MAX];
+	unsigned int kind = pctrie_node_kind(s);
+	bool wide = kind == PCTRIE_K_WIDE_SKIP;
+	uint64_t miss[PCTRIE_KEY_MAX - 1];
+	unsigned int i;
+	uint64_t next;
+
+	ctx->res.nb_skips++;
+	if (wide)
+		ctx->res.nb_wide_skips++;
+
+	audit_mix(ctx, PCTRIE_T_SKIP | (uint64_t)s->hdr.nb_bytes << DIGEST_LEN_SHIFT);
+
+	/* the entry and the start of the node, before the rest of it is read */
+	CHECK(ctx, (kind == PCTRIE_K_SKIP || wide) && audit_chunk(ctx, s, kind),
+	      "skip at depth %u not in a chunk of skips", depth);
+	CHECK(ctx, s->hdr.nb_bytes >= PCTRIE_SKIP_MIN_BYTES && end <= key_bits,
+	      "skip of %u bytes at depth %u", s->hdr.nb_bytes, depth);
+	CHECK(ctx, above == 0, "skip at depth %u not merged with the node above", depth);
+	CHECK(ctx, s->hdr.start == depth / PCTRIE_LEVEL_BITS,
+	      "skip at depth %u that starts at byte %u", depth, s->hdr.start);
+	CHECK(ctx, PCTRIE_BYTE(e) == ((end / PCTRIE_LEVEL_BITS) & PCTRIE_BYTE_MASK),
+	      "skip at depth %u with byte %u in its entry", depth, PCTRIE_BYTE(e));
+	CHECK(ctx, (PCTRIE_TAG(e) == PCTRIE_T_WIDE_SKIP) == wide,
+	      "skip at depth %u with tag %u in its entry", depth, (unsigned int)PCTRIE_TAG(e));
+	if (ctx->failed)
+		return;
+
+	CHECK(ctx, audit_once(ctx, s, kind), "skip at depth %u reached twice", depth);
+
+	/* the pattern and the mask, byte by byte: set on the bytes of the skip only */
+	memcpy(pattern, s->pattern, sizeof(pattern));
+	memcpy(mask, s->mask, sizeof(mask));
+	for (i = 0; i < PCTRIE_KEY_MAX; i++) {
+		bool in_skip = i >= depth / PCTRIE_LEVEL_BITS &&
+			       i < end / PCTRIE_LEVEL_BITS;
+
+		CHECK(ctx, mask[i] == (in_skip ? UINT8_MAX : 0),
+		      "skip at depth %u: bad mask at byte %u", depth, i);
+		CHECK(ctx, in_skip || pattern[i] == 0,
+		      "skip at depth %u: pattern set at byte %u, out of the skip", depth, i);
+		if (in_skip)
+			audit_mix(ctx, pattern[i]);
+	}
+
+	/* the miss leaves: the leaf of the longest route ending before each byte */
+	pctrie_skip_miss_read(s, 0, s->hdr.nb_bytes, miss);
+	for (i = 0; i < s->hdr.nb_bytes; i++) {
+		int byte_depth = depth + PCTRIE_LEVEL_BITS * i;
+
+		CHECK(ctx, PCTRIE_TAG(miss[i]) == PCTRIE_T_LEAF,
+		      "skip at depth %u: miss entry of byte %u is not a leaf", depth, i);
+		if (ctx->failed)
+			return;
+
+		CHECK(ctx, PCTRIE_LEAF_LEN(miss[i]) <= byte_depth,
+		      "skip at depth %u: miss leaf of byte %u of a /%d route", depth, i,
+		      PCTRIE_LEAF_LEN(miss[i]));
+		CHECK(ctx, i == 0 || miss[i] == miss[i - 1] ||
+		      PCTRIE_LEAF_LEN(miss[i]) == byte_depth,
+		      "skip at depth %u: miss leaf of byte %u changes with no route ending there",
+		      depth, i);
+		audit_mix(ctx, miss[i]);
+	}
+
+	CHECK(ctx, kind == pctrie_skip_kind(miss, s->hdr.nb_bytes),
+	      "skip at depth %u: %s", depth,
+	      wide ? "wide with one miss leaf" : "not wide with several miss leaves");
+
+	/* the entry below: where the last route of the skip ends, and no other skip */
+	next = pctrie_load(&s->next);
+	CHECK(ctx, PCTRIE_TAG(next) != PCTRIE_T_LEAF || PCTRIE_LEAF_LEN(next) == (int)end,
+	      "skip at depth %u ends after its last route, a /%d", depth,
+	      PCTRIE_LEAF_LEN(next));
+	CHECK(ctx, !PCTRIE_IS_SKIP(next),
+	      "skip at depth %u not merged with the next one", depth);
+
+	audit_slot(ctx, next, end, PCTRIE_SKIP_MIN_BYTES);
+}
+
+static void
+audit_slot(struct audit_ctx *ctx, uint64_t e, unsigned int depth, unsigned int above)
 {
 	if (ctx->failed)
 		return;
 
 	if (PCTRIE_TAG(e) == PCTRIE_T_LEAF)
 		audit_leaf(ctx, e, depth);
+	else if (PCTRIE_TAG(e) == PCTRIE_T_GROUP)
+		audit_group(ctx, e, depth, above);
 	else
-		audit_group(ctx, e, depth);
+		audit_skip(ctx, e, depth, above);
 }
 
 /*
- * The groups found by the walk against the counter of the pool, and that
- * counter against the count made again from the RIB, nb_all.
+ * The nodes found by the walk against the counters of the pool, and those
+ * counters against the counts made again from the RIB, nb_all and
+ * nb_inner_ends.
  */
 static void
-audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS])
+audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
+	     uint64_t nb_inner_ends)
 {
 	const struct pctrie_pool *p = &ctx->t->pool;
 	const uint64_t nb_all_groups = p->counts[PCTRIE_K_GROUP].nb_all;
-	const struct fib_chunks *groups = &p->allocs[PCTRIE_K_GROUP];
+	const uint64_t nb_all_skips = p->counts[PCTRIE_K_SKIP].nb_all;
 	const struct pctrie_audit *res = &ctx->res;
+	const uint64_t nb_found[PCTRIE_NB_KINDS] = {
+		[PCTRIE_K_GROUP] = res->nb_groups,
+		[PCTRIE_K_SKIP] = res->nb_skips - res->nb_wide_skips,
+		[PCTRIE_K_WIDE_SKIP] = res->nb_wide_skips,
+	};
+	/* the nodes of each kind the pool owns at least, for all the routes */
+	const uint64_t nb_needed[PCTRIE_NB_KINDS] = {
+		[PCTRIE_K_GROUP] = nb_all_groups,
+		[PCTRIE_K_SKIP] = nb_all_groups + nb_all_skips,
+		[PCTRIE_K_WIDE_SKIP] = p->nb_inner_ends,
+	};
+	unsigned int kind;
 
-	/* the counter of all the routes matches the RIB */
-	CHECK(ctx, nb_all[PCTRIE_K_GROUP] == (int64_t)nb_all_groups,
-	      "%" PRId64 " groups for all the routes of the RIB, %" PRIu64 " counted",
-	      nb_all[PCTRIE_K_GROUP], nb_all_groups);
+	/* the counters of all the routes match the RIB */
+	CHECK(ctx, nb_all[PCTRIE_K_GROUP] == (int64_t)nb_all_groups &&
+	      nb_all[PCTRIE_K_SKIP] == (int64_t)nb_all_skips,
+	      "%" PRId64 " groups and %" PRId64 " skips for all the routes of the RIB, "
+	      "%" PRIu64 " and %" PRIu64 " counted", nb_all[PCTRIE_K_GROUP],
+	      nb_all[PCTRIE_K_SKIP], nb_all_groups, nb_all_skips);
+	CHECK(ctx, nb_inner_ends == p->nb_inner_ends,
+	      "%" PRIu64 " routes can end inside a skip, %" PRIu64 " counted",
+	      nb_inner_ends, p->nb_inner_ends);
+	CHECK(ctx, res->nb_wide_skips <= p->nb_inner_ends,
+	      "%" PRIu64 " wide skips for %" PRIu64 " routes that can end inside a skip",
+	      res->nb_wide_skips, p->nb_inner_ends);
 
 	/* the table holds all the routes */
-	CHECK(ctx, res->nb_groups == nb_all_groups,
-	      "%" PRIu64 " groups in the table, %" PRIu64 " counted",
-	      res->nb_groups, nb_all_groups);
+	CHECK(ctx, res->nb_groups == nb_all_groups && res->nb_skips == nb_all_skips,
+	      "%" PRIu64 " groups and %" PRIu64 " skips in the table, %"
+	      PRIu64 " and %" PRIu64 " counted",
+	      res->nb_groups, res->nb_skips, nb_all_groups, nb_all_skips);
 
-	/* the groups found are those in use, and enough are owned */
-	CHECK(ctx, res->nb_groups == pool_used_count(p, PCTRIE_K_GROUP),
-	      "%" PRIu64 " groups in the table, %" PRIu64 " counted by the pool",
-	      res->nb_groups, pool_used_count(p, PCTRIE_K_GROUP));
-	CHECK(ctx, fib_chunks_obj_count(groups) >= nb_all_groups,
-	      "%" PRIu64 " groups owned for %" PRIu64 " groups of all the routes: "
-	      "updates may fail", fib_chunks_obj_count(groups), nb_all_groups);
+	/* of each kind: the nodes found are those in use, and enough are owned */
+	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
+		CHECK(ctx, nb_found[kind] == pool_used_count(p, kind),
+		      "%" PRIu64 " nodes of kind %u in the table, %" PRIu64
+		      " counted by the pool", nb_found[kind], kind, pool_used_count(p, kind));
+		CHECK(ctx, fib_chunks_obj_count(&p->allocs[kind]) >= nb_needed[kind],
+		      "%" PRIu64 " nodes of kind %u owned, %" PRIu64
+		      " needed for all the routes: updates may fail",
+		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed[kind]);
+	}
 }
 
 int
 pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KINDS],
-		   struct pctrie_audit *res)
+		   uint64_t nb_inner_ends, struct pctrie_audit *res)
 {
 	struct audit_ctx ctx = { .t = t, .digest = res != NULL };
 	const struct pctrie_pool *p = &t->pool;
@@ -250,9 +397,13 @@ pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KI
 		audit_free_nodes(&ctx, kind);
 
 	ctx.res.nb_free_groups = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_GROUP]);
+	ctx.res.nb_free_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_SKIP]);
+	ctx.res.nb_free_wide_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_WIDE_SKIP]);
 	ctx.res.nb_all_groups = p->counts[PCTRIE_K_GROUP].nb_all;
+	ctx.res.nb_all_skips = p->counts[PCTRIE_K_SKIP].nb_all;
+	ctx.res.nb_inner_ends = p->nb_inner_ends;
 
-	audit_counts(&ctx, nb_all);
+	audit_counts(&ctx, nb_all, nb_inner_ends);
 
 	if (res != NULL)
 		*res = ctx.res;
