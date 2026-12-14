@@ -33,8 +33,10 @@ struct rte_fib_pctrie_conf {
 	/**
 	 * Limit, in kB, of the memory of the nodes of the FIB: at least
 	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for none. The memory is taken by
-	 * chunks of nodes, when nodes are needed. The root array, the RIB
-	 * and the metadata of the FIB are not part of it.
+	 * chunks of nodes of one kind, when nodes are needed. The limit
+	 * counts the chunks, full or not: an add can fail with -ENOSPC
+	 * while the chunks of another kind have free nodes. The root
+	 * array, the RIB and the metadata of the FIB are not part of it.
 	 * Without a limit, the FIB takes what its routes need from the EAL
 	 * heap. A limit keeps memory of that heap for its other users.
 	 */

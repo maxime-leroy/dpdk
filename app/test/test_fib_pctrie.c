@@ -33,12 +33,18 @@
 #define GUARD_WORD      (UINT64_C(0x0101010101010101) * GUARD_BYTE)
 /* More lone routes than a pool of the smallest size holds. */
 #define LONE_MAX        5000
+/* Lone routes of the tests of the memory of a pool: many chunks of skips. */
+#define GROW_ROUTES     20000
 #define MAX_ROUTES      512
 #define RAND_SEED       UINT64_C(88172645463325252)
 #define BULK_MAX        64
 /* values of a key byte */
 #define BYTE_VALUES     (UINT8_MAX + 1)
 #define POOL_SIZE       (64 * 1024)     /* kB */
+/* The most bytes of a chunk of nodes, of any kind. */
+#define CHUNK_MAX       RTE_MAX3(PCTRIE_GROUPS_PER_CHUNK * sizeof(struct pctrie_group), \
+				 PCTRIE_SKIPS_PER_CHUNK * PCTRIE_SKIP_SIZE, \
+				 PCTRIE_WIDE_SKIPS_PER_CHUNK * PCTRIE_WIDE_SKIP_SIZE)
 
 /* A FIB of either family behind one set of helpers. */
 struct tfib {
@@ -265,15 +271,17 @@ tfib_audit(const struct tfib *f, struct pctrie_audit *res)
 	return rte_fib_pctrie_audit(f->fib, res);
 }
 
-/* The table has its canonical shape and holds that many groups. */
+/* The table has its canonical shape and holds that many nodes. */
 static int
-tfib_expect(struct tfib *f, uint64_t groups)
+tfib_expect(struct tfib *f, uint64_t groups, uint64_t skips)
 {
 	struct pctrie_audit audit;
 
 	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "table audit failed");
 	TEST_ASSERT_EQUAL(audit.nb_groups, groups, "%" PRIu64 " groups, expected %" PRIu64,
 			  audit.nb_groups, groups);
+	TEST_ASSERT_EQUAL(audit.nb_skips, skips, "%" PRIu64 " skips, expected %" PRIu64,
+			  audit.nb_skips, skips);
 	return TEST_SUCCESS;
 }
 
@@ -284,7 +292,7 @@ tfib_expect_empty(struct tfib *f)
 	const struct pctrie_tbl *t = f->dp;
 	uint32_t i;
 
-	TEST_ASSERT_SUCCESS(tfib_expect(f, 0), "nodes left");
+	TEST_ASSERT_SUCCESS(tfib_expect(f, 0, 0), "nodes left");
 	for (i = 0; i < UINT32_C(1) << t->root_bits; i++)
 		TEST_ASSERT_EQUAL(pctrie_load(&t->root[i]), PCTRIE_LEAF(t->def_nh, PCTRIE_NO_ROUTE),
 				  "root entry %u holds a route", i);
@@ -552,8 +560,9 @@ single_route(bool v6, uint8_t root_bits)
 					DEF_NH), "FIB create failed");
 	for (i = 0; i < RTE_DIM(lens); i++) {
 		unsigned int len = lens[i];
-		unsigned int groups = len > root_bits ?
-				      (len - root_bits + CHAR_BIT - 1) / CHAR_BIT : 0;
+		bool below_root = len > root_bits;
+		bool skip = below_root && len / CHAR_BIT > root_bits / CHAR_BIT;
+		bool group = below_root && len % CHAR_BIT != 0;
 
 		if (len > key_bits)
 			continue;
@@ -563,7 +572,7 @@ single_route(bool v6, uint8_t root_bits)
 		memcpy(r.key, first, KEY_MAX);
 
 		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r), "add /%u failed", len);
-		TEST_ASSERT_SUCCESS(tfib_expect(&f, groups), "groups of a /%u", len);
+		TEST_ASSERT_SUCCESS(tfib_expect(&f, group, skip), "nodes of a /%u", len);
 		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), 1, "first address of /%u", len);
 		TEST_ASSERT_EQUAL(tfib_lookup(&f, last), 1, "last address of /%u", len);
 		memcpy(out, first, KEY_MAX);
@@ -576,7 +585,7 @@ single_route(bool v6, uint8_t root_bits)
 					  "address after /%u", len);
 
 		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r), "delete /%u failed", len);
-		TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty after /%u", len);
+		TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty after /%u", len);
 		TEST_ASSERT_EQUAL(tfib_lookup(&f, first), DEF_NH,
 				  "/%u still there", len);
 	}
@@ -611,12 +620,13 @@ test_single_route_root24(void)
 }
 
 /*
- * Two routes added to a table: the group count when both are in, and the same
+ * Two routes added to a table: the node counts when both are in, and the same
  * shape whatever the order they were added in or the one deleted first. The
  * table is back to what it was at the end.
  */
 static int
-route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_t groups)
+route_pair(struct tfib *f, const struct route *a, const struct route *b,
+	   uint64_t groups, uint64_t skips)
 {
 	uint64_t start, only_a, only_b, both, d;
 	uint8_t first[KEY_MAX], last[KEY_MAX];
@@ -631,7 +641,9 @@ route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_
 
 	TEST_ASSERT_SUCCESS(tfib_add_route(f, a), "add a after b");
 	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "a and b");
-	TEST_ASSERT_EQUAL(audit.nb_groups, groups, "a and b: %" PRIu64 " groups", audit.nb_groups);
+	TEST_ASSERT(audit.nb_groups == groups && audit.nb_skips == skips,
+		    "a and b: %" PRIu64 " groups and %" PRIu64 " skips",
+		    audit.nb_groups, audit.nb_skips);
 	both = audit.digest;
 
 	/* the longest of the two wins on its range, at both ends */
@@ -663,12 +675,178 @@ route_pair(struct tfib *f, const struct route *a, const struct route *b, uint64_
 }
 
 /*
+ * Every way a second route changes the skip of a first one. With a root of
+ * 16 bits, 2001:db8:1111:2222:3333::/80 alone is one skip over 8 bytes.
+ */
+static int
+test_skip_split(void)
+{
+	const struct {
+		struct route r;
+		uint64_t nb_groups, nb_skips, nb_wide;
+		const char *what;
+	} cases[] = {
+		{ route("20010db81111", 48, 2), 0, 1, 1,
+			"ends between two skipped bytes" },
+		{ route("20010db81110", 44, 2), 1, 2, 0,
+			"ends inside a skipped byte and covers the skip" },
+		{ route("20010db811f0", 44, 2), 1, 2, 0,
+			"ends inside a skipped byte, beside the skip" },
+		{ route("20010db8111122223330", 76, 2), 1, 1, 0,
+			"ends inside the last skipped byte and covers the skip" },
+		{ route("20010db81111222233f0", 76, 2), 1, 1, 0,
+			"ends inside the last skipped byte, beside the skip" },
+		{ route("20010c", 22, 2), 1, 1, 0,
+			"ends inside the first skipped byte and covers the skip" },
+		{ route("2001f0", 22, 2), 1, 1, 0,
+			"ends inside the first skipped byte, beside the skip" },
+		{ route("20010db811112299", 64, 2), 1, 2, 0,
+			"differs in a skipped byte and ends right after it" },
+		{ route("20010db811112299000000000001", 112, 2), 1, 3, 0,
+			"differs in a skipped byte and goes further" },
+		{ route("2001ff", 24, 2), 1, 1, 0,
+			"differs in the first skipped byte" },
+		{ route("20010db8111122223344", 80, 2), 1, 1, 0,
+			"differs in the last skipped byte" },
+		{ route("20010db8111122223333aaaa", 96, 2), 0, 1, 1,
+			"goes further than the skip" },
+		{ route("20010db8111122223333aaa0", 92, 2), 1, 1, 1,
+			"goes further than the skip and ends inside a byte" },
+		{ route("2001", 16, 2), 0, 1, 0,
+			"ends on the root slot of the skip" },
+	};
+	const struct route base = route("20010db8111122223333", 80, 1);
+	struct pctrie_audit audit;
+	unsigned int i;
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &base), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "one skip");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &base), "delete failed");
+	for (i = 0; i < RTE_DIM(cases); i++) {
+		TEST_ASSERT_SUCCESS(route_pair(&f, &base, &cases[i].r,
+					       cases[i].nb_groups, cases[i].nb_skips),
+				    "second route %s", cases[i].what);
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &base), "add failed");
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &cases[i].r), "add failed");
+		TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+		TEST_ASSERT_EQUAL(audit.nb_wide_skips, cases[i].nb_wide,
+				  "%" PRIu64 " wide skips, second route %s", audit.nb_wide_skips,
+				  cases[i].what);
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &cases[i].r), "delete failed");
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &base), "delete failed");
+	}
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/* The table has that many wide skips, and routes that can end inside a skip. */
+static int
+expect_wide(struct tfib *f, uint64_t wide, uint64_t inner_ends)
+{
+	struct pctrie_audit audit;
+
+	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_wide_skips, wide, "%" PRIu64 " wide skips, expected %" PRIu64,
+			  audit.nb_wide_skips, wide);
+	TEST_ASSERT_EQUAL(audit.nb_inner_ends, inner_ends,
+			  "%" PRIu64 " inner ends, expected %" PRIu64, audit.nb_inner_ends,
+			  inner_ends);
+	return TEST_SUCCESS;
+}
+
+/* The next hop of key with its byte i set to v. */
+static uint64_t
+lookup_byte(struct tfib *f, const uint8_t *key, unsigned int i, uint8_t v)
+{
+	uint8_t k[KEY_MAX];
+
+	memcpy(k, key, KEY_MAX);
+	k[i] = v;
+	return tfib_lookup(f, k);
+}
+
+/*
+ * A skip inside which routes end is wide, with a miss leaf per byte, and gets
+ * back to one leaf when the last of them goes. With a root of 16 bits, the
+ * host route is one skip over 14 bytes.
+ */
+static int
+test_wide_skip(void)
+{
+	const struct route host = route("20010db8111122223333444455556666", 128, 1);
+	const struct route r64b = route("20010db811112222", 64, 4);
+	const struct route r64 = route("20010db811112222", 64, 3);
+	const struct route r48 = route("20010db81111", 48, 2);
+	const struct route v4host = route("0a010203", 32, 1);
+	const struct route v4r16 = route("0a01", 16, 2);
+	const uint8_t *k = host.key;
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &host), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "host alone");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "host alone");
+
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r48), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "a /48 inside");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "a /48 inside");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r64), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "a /48 and a /64 inside");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "a /48 and a /64 inside");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, k), 1, "host");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 3, 0xb9), DEF_NH, "outside the /48");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 6, 0x23), 2, "in the /48 only");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 3, "in the /64");
+
+	/* a next hop change rewrites the leaves in place */
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r64b), "next hop change failed");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "/64 changed");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 4, "in the changed /64");
+
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r48), "delete failed");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "the /64 left inside");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 6, 0x23), DEF_NH, "the /48 is gone");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 4, "in the /64");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r64), "delete failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "host alone again");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "host alone again");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), DEF_NH, "the /64 is gone");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &host), "delete failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "empty");
+	tfib_free(&f);
+
+	/* IPv4, root of 8 bits: the host route is one skip over 3 bytes */
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 8, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &v4host), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &v4r16), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "IPv4 /16 inside");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 1), "IPv4 /16 inside");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, v4host.key, 1, 2), DEF_NH, "outside the /16");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, v4host.key, 2, 3), 2, "in the /16");
+	TEST_ASSERT_EQUAL(tfib_lookup(&f, v4host.key), 1, "IPv4 host");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &v4r16), "delete failed");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "IPv4 host alone");
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/*
  * Routes that differ in the first bit of a byte share one group, the case a
  * per-route count of nodes gets wrong when it only looks at the parent.
  */
 static int
 siblings(uint8_t root_bits)
 {
+	/* right below a root of 24 bits, the group needs no skip above it */
+	const uint64_t skips = root_bits == 24 ? 0 : 1;
 	const struct route l48 = route("20010db8aa00", 48, 1);
 	const struct route r48 = route("20010db8aa80", 48, 2);
 	const struct route p40 = route("20010db8aa", 40, 3);
@@ -680,19 +858,16 @@ siblings(uint8_t root_bits)
 
 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, root_bits, POOL_SIZE, DEF_NH),
 			    "FIB create failed");
-	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, (48 - root_bits) / CHAR_BIT),
-			    "two /48 under a /40");
-	TEST_ASSERT_SUCCESS(route_pair(&f, &l32, &r32, (32 - root_bits) / CHAR_BIT),
-			    "two /32 under a /24");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1), "two /48 under a /40");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l32, &r32, 1, skips), "two /32 under a /24");
 	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &p40), "add failed");
-	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, (48 - root_bits) / CHAR_BIT),
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l48, &r48, 1, 1),
 			    "two /48 under a /40 route");
 	tfib_free(&f);
 
 	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, root_bits, POOL_SIZE, DEF_NH),
 			    "FIB create failed");
-	TEST_ASSERT_SUCCESS(route_pair(&f, &l4, &r4, (32 - root_bits) / CHAR_BIT),
-			    "two IPv4 /32 in a /24");
+	TEST_ASSERT_SUCCESS(route_pair(&f, &l4, &r4, 1, skips), "two IPv4 /32 in a /24");
 	tfib_free(&f);
 
 	return TEST_SUCCESS;
@@ -1027,7 +1202,9 @@ test_next_hop_change(void)
 	TEST_ASSERT_SUCCESS(tfib_add(&f, mid.key, mid.len, 20), "change failed");
 	TEST_ASSERT_SUCCESS(tfib_audit(&f, &after), "audit failed");
 	TEST_ASSERT_EQUAL(after.nb_groups, before.nb_groups, "groups changed");
+	TEST_ASSERT_EQUAL(after.nb_skips, before.nb_skips, "skips changed");
 	TEST_ASSERT_EQUAL(after.nb_free_groups, before.nb_free_groups, "a group was taken");
+	TEST_ASSERT_EQUAL(after.nb_free_skips, before.nb_free_skips, "a skip was taken");
 
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_mid), 20, "new next hop");
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, in_top), 1, "covering route changed");
@@ -1097,8 +1274,8 @@ rib_full(bool v6)
 	TEST_ASSERT_EQUAL(ret, -ENOMEM, "add in a full RIB returned %d", ret);
 	TEST_ASSERT(n >= 4, "RIB full after %u routes", n);
 	TEST_ASSERT_SUCCESS(tfib_audit(&f, &after), "audit failed");
-	TEST_ASSERT(after.nb_groups == before.nb_groups && after.digest == before.digest,
-		    "refused add changed the table");
+	TEST_ASSERT(after.nb_groups == before.nb_groups && after.nb_skips == before.nb_skips &&
+		    after.digest == before.digest, "refused add changed the table");
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, key), DEF_NH, "refused route is visible");
 	for (i = 0; i < n; i++) {
 		key[1] = i;
@@ -1126,9 +1303,9 @@ test_rib_full(void)
 }
 
 /*
- * A pool of the smallest size. A refused add leaves the table as it was, next
- * hop changes and adds that need no node still succeed, deletes never fail,
- * and the nodes are reused.
+ * A pool of the smallest size: one chunk of groups, one chunk of skips.
+ * A refused add leaves the table as it was, next hop changes and adds that
+ * need no node still succeed, deletes never fail, and the nodes are reused.
  */
 static int
 test_full_pool(void)
@@ -1148,7 +1325,7 @@ test_full_pool(void)
 	g[3] = 1;
 	TEST_ASSERT_SUCCESS(tfib_add(&f, g, 32, 2), "add failed");
 
-	/* lone /32 routes, one group each, until the pool refuses */
+	/* lone /32 routes, one skip each, until the pool refuses */
 	for (lone = 0; lone < LONE_MAX; lone++) {
 		key_set_index(key, 20, lone);
 		key[2] = 7;
@@ -1159,7 +1336,7 @@ test_full_pool(void)
 	}
 
 	TEST_ASSERT_EQUAL(ret, -ENOSPC, "pool never full after %u routes", lone);
-	TEST_ASSERT(lone > 10, "pool full after %u routes only", lone);
+	TEST_ASSERT(lone > 100, "pool full after %u routes only", lone);
 	TEST_ASSERT_SUCCESS(tfib_digest(&f, &before), "audit failed");
 	TEST_ASSERT_EQUAL(tfib_add(&f, key, 32, 3), -ENOSPC, "second refusal");
 	TEST_ASSERT_SUCCESS(tfib_digest(&f, &after), "audit failed");
@@ -1175,7 +1352,7 @@ test_full_pool(void)
 			    "route inside an existing group refused");
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, g), 5, "route not added");
 
-	/* the group disappears with its last route */
+	/* the group becomes a skip, then disappears */
 	for (i = 0; i < 3; i++) {
 		g[3] = 2 - i;
 		TEST_ASSERT_SUCCESS(tfib_del(&f, g, 32), "delete failed");
@@ -1187,7 +1364,7 @@ test_full_pool(void)
 		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 32), "delete failed");
 	}
 
-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
 
 	/* the same routes fit again */
 	for (again = 0; again < LONE_MAX; again++) {
@@ -1197,6 +1374,102 @@ test_full_pool(void)
 	}
 
 	TEST_ASSERT(again >= lone, "%u routes fit, then only %u", lone, again);
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * Groups run out before skips: every group can still become a skip when one
+ * of its two routes is deleted, with no group nor skip left to take.
+ */
+static int
+test_full_pool_groups(void)
+{
+	uint8_t key[KEY_MAX] = {0};
+	unsigned int pairs, i;
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 16,
+					RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH), "FIB create failed");
+
+	/* two /24 that differ in their third byte: one group per pair */
+	key[0] = 10;
+	for (pairs = 0; pairs < 256; pairs++) {
+		key[1] = pairs;
+		key[2] = 0;
+		if (tfib_add(&f, key, 24, 1) != 0)
+			break;
+
+		key[2] = 1;
+		if (tfib_add(&f, key, 24, 2) != 0) {
+			key[2] = 0;
+			TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
+			break;
+		}
+	}
+
+	TEST_ASSERT(pairs > 10 && pairs < 256, "%u pairs fit", pairs);
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, pairs, 0), "one group per pair");
+
+	for (i = 0; i < pairs; i++) {
+		key[1] = i;
+		key[2] = 1;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
+		key[2] = 0;
+		TEST_ASSERT_EQUAL(tfib_lookup(&f, key), 1, "remaining route");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, pairs), "one skip per route");
+	for (i = 0; i < pairs; i++) {
+		key[1] = i;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * Deletes that each turn a group into a skip, more than a chunk of skips: the
+ * FIB owns a skip for each group, so that no delete lacks one.
+ */
+static int
+test_del_groups_to_skips(void)
+{
+	unsigned int n = 2 * PCTRIE_SKIPS_PER_CHUNK, i;
+	uint8_t key[KEY_MAX] = {0};
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_g2s", false, 16, 0, DEF_NH),
+			    "FIB create failed");
+
+	/* two /24 that differ in their third byte: one group per pair */
+	for (i = 0; i < n; i++) {
+		key_set_index(key, 10, i);
+		key[2] = 0;
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 24, 1), "add failed");
+		key[2] = 1;
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 24, 2), "add failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, n, 0), "one group per pair");
+	for (i = 0; i < n; i++) {
+		key_set_index(key, 10, i);
+		key[2] = 1;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, n), "one skip per route");
+	for (i = 0; i < n; i++) {
+		key_set_index(key, 10, i);
+		key[2] = 0;
+		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 24), "delete failed");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect_empty(&f), "empty");
 	tfib_free(&f);
 
 	return TEST_SUCCESS;
@@ -1221,7 +1494,7 @@ test_network_order(void)
 		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),        /* the /16, in the root */
 		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),        /* the /32, in the group */
 		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),      /* the /25, in the group */
-		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32 */
+		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32, a skip */
 		RTE_BE32(RTE_IPV4(11, 0, 0, 1)),        /* no route */
 	};
 	const uint64_t want[] = { 1, 2, 3, 4, DEF_NH };
@@ -1365,9 +1638,9 @@ test_pool_grow(void)
 			    "FIB create failed");
 	TEST_ASSERT_EQUAL(tfib_size(&f), 0, "memory taken before any node is needed");
 
-	/* lone /128 in distinct root slots, one group for each byte below the root */
+	/* lone /128 in distinct root slots, one skip each */
 	key_from_hex(key, "20010db8000000000000000000000001");
-	for (i = 0; i < 1000; i++) {
+	for (i = 0; i < GROW_ROUTES; i++) {
 		key_set_index(key, 0x20, i);
 		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 1), "add %u refused", i);
 		TEST_ASSERT(tfib_size(&f) >= size,
@@ -1376,19 +1649,19 @@ test_pool_grow(void)
 		size = tfib_size(&f);
 	}
 
-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 1000 * (128 - 16) / CHAR_BIT), "after the adds");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, GROW_ROUTES), "after the adds");
 	TEST_ASSERT(grew > 10, "the memory grew %u times only", grew);
 
-	/* the groups of the routes, and at most one chunk spare */
-	TEST_ASSERT(size <= (1000 * (128 - 16) / CHAR_BIT + PCTRIE_GROUPS_PER_CHUNK) *
-		    sizeof(struct pctrie_group), "%" PRIu64 " bytes taken", size);
+	/* the deletes of these skips need no skip: at most one chunk per kind spare */
+	TEST_ASSERT(size <= 2 * GROW_ROUTES * PCTRIE_SKIP_SIZE +
+		    2 * CHUNK_MAX, "%" PRIu64 " bytes taken", size);
 
-	for (i = 0; i < 1000; i++) {
+	for (i = 0; i < GROW_ROUTES; i++) {
 		key_set_index(key, 0x20, i);
 		TEST_ASSERT_SUCCESS(tfib_del(&f, key, 128), "delete failed");
 	}
 
-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "after the deletes");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "after the deletes");
 	tfib_free(&f);
 
 	return TEST_SUCCESS;
@@ -1598,7 +1871,7 @@ test_short_routes(void)
 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r16), "delete failed");
 	TEST_ASSERT_EQUAL(tfib_lookup(&f, a), 1, "wrong next hop");
 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r8), "delete failed");
-	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0), "empty");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
 	tfib_free(&f);
 
 	return TEST_SUCCESS;
@@ -1611,12 +1884,16 @@ static struct unit_test_suite fib_pctrie_tests = {
 	.unit_test_cases = {
 		TEST_CASE(test_invalid),
 		TEST_CASE(test_single_route),
+		TEST_CASE(test_skip_split),
+		TEST_CASE(test_wide_skip),
 		TEST_CASE(test_siblings),
 		TEST_CASE(test_next_hop_change),
 		TEST_CASE(test_network_order),
 		TEST_CASE(test_bulk),
 		TEST_CASE(test_rib_full),
 		TEST_CASE(test_full_pool),
+		TEST_CASE(test_full_pool_groups),
+		TEST_CASE(test_del_groups_to_skips),
 		TEST_CASE(test_defaults),
 		TEST_CASE(test_pool_grow),
 		TEST_CASE(test_short_routes),

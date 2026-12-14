@@ -156,6 +156,21 @@ rib_next(const struct rib *r, void *last)
 				RTE_RIB6_GET_NXT_ALL);
 }
 
+/* The routes covered by a route and by no other route between: its children. */
+static void *
+rib_next_child(const struct rib *r, const struct route *rt, void *last)
+{
+	struct rte_ipv6_addr ip;
+
+	if (r->v6 == NULL)
+		return rte_rib_get_nxt(r->v4, key_to_ip4(rt->key), rt->len, last,
+				       RTE_RIB_GET_NXT_COVER);
+
+	memcpy(ip.a, rt->key, sizeof(ip.a));
+
+	return rte_rib6_get_nxt(r->v6, &ip, rt->len, last, RTE_RIB6_GET_NXT_COVER);
+}
+
 /* What the RIB tells about one slot on the path of a key. */
 struct path_below {
 	/*
@@ -163,6 +178,7 @@ struct path_below {
 	 * depth of the slot, within it, or -1 for none.
 	 */
 	int len;
+	uint8_t key[PCTRIE_KEY_MAX];    /* a key with that common prefix, when len is not -1 */
 };
 
 /* The slots of a route of length len: those on its path from the root. */
@@ -188,16 +204,22 @@ rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned i
 	if (r->v6 == NULL) {
 		rte_rib_get_below_path(r->v4, key_to_ip4(key), depth, PCTRIE_LEVEL_BITS, nb_slots,
 				       below4);
-		for (i = 0; i < nb_slots; i++)
+		for (i = 0; i < nb_slots; i++) {
 			below[i].len = below4[i].depth;
+			if (below4[i].depth != RIB_BELOW_NONE)
+				pctrie_key_from_ip4(below[i].key, rte_cpu_to_be_32(below4[i].ip));
+		}
 
 		return;
 	}
 
 	memcpy(ip.a, key, sizeof(ip.a));
 	rte_rib6_get_below_path(r->v6, &ip, depth, PCTRIE_LEVEL_BITS, nb_slots, below6);
-	for (i = 0; i < nb_slots; i++)
+	for (i = 0; i < nb_slots; i++) {
 		below[i].len = below6[i].depth;
+		if (below6[i].depth != RIB_BELOW_NONE)
+			memcpy(below[i].key, below6[i].ip.a, sizeof(below6[i].ip.a));
+	}
 }
 
 /*
@@ -205,15 +227,135 @@ rib_path(const struct rib *r, const uint8_t *key, unsigned int depth, unsigned i
  * the pool then owns the nodes the update takes, and its writes never fail.
  *
  * Take the routes within a slot that are strictly longer than its depth (a
- * multiple of 8, from the root bits on). With none, the slot is a leaf, else
- * a group. Adding or deleting a route only changes the slots on its path.
+ * multiple of 8, from the root bits on). With none, the slot is a leaf. If
+ * they do not all share the next byte, or one ends inside it, the slot is a
+ * group. Else the slot is part of a skip, and starts one when it is a root
+ * slot or when the slot above is not part of a skip. The common prefix of the
+ * routes below a slot, read from the RIB, tells all.
+ * Adding or deleting a route only changes the slots on its path and the slots
+ * that followed them in a skip.
  */
+
+/*
+ * Count the skips that the route key/len starts off its path, with below[]
+ * read from the RIB without the route.
+ *
+ * When the routes below a slot of the path all share the next byte, the slot
+ * is part of a skip. If the route ends inside that byte, or has another
+ * value for it, the slot becomes a group and the skip is cut there: the slot
+ * after it, on the path of the other routes, starts a skip of its own when
+ * those routes share the byte after too.
+ */
+static int64_t
+cut_skips_count(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+		unsigned int len, const struct path_below *below)
+{
+	unsigned int depth = t->root_bits;
+	struct path_below next;
+	int64_t nb_skips = 0;
+	unsigned int i;
+
+	for (i = 0; depth < len; i++, depth += PCTRIE_LEVEL_BITS) {
+		const uint8_t *below_key = below[i].key;
+
+		if (below[i].len < (int)depth + PCTRIE_LEVEL_BITS)
+			continue;
+
+		if (len >= depth + PCTRIE_LEVEL_BITS &&
+		    below_key[depth / PCTRIE_LEVEL_BITS] == key[depth / PCTRIE_LEVEL_BITS])
+			continue;
+
+		rib_path(r, below_key, depth + PCTRIE_LEVEL_BITS, 1, &next);
+		if (next.len >= (int)depth + 2 * PCTRIE_LEVEL_BITS)
+			nb_skips++;
+	}
+
+	return nb_skips;
+}
+
+/*
+ * The node the i-th slot of a path, at that depth, starts: a group, a skip, or
+ * PCTRIE_NB_KINDS for a leaf or a slot inside a skip.
+ */
+static unsigned int
+path_slot_kind(const struct path_below *below, unsigned int i, unsigned int depth)
+{
+	if (below[i].len < (int)depth + PCTRIE_LEVEL_BITS)
+		return PCTRIE_K_GROUP;
+
+	/* below the root or a group */
+	if (i == 0 || below[i - 1].len < (int)depth)
+		return PCTRIE_K_SKIP;
+
+	return PCTRIE_NB_KINDS;
+}
+
+/* Count in nb_nodes[] the nodes of the nb_slots slots of a path. */
+static void
+count_slots(const struct pctrie_tbl *t, const struct path_below *below, unsigned int nb_slots,
+	    int64_t nb_nodes[PCTRIE_NB_KINDS])
+{
+	unsigned int depth = t->root_bits;
+	unsigned int i, kind;
+
+	memset(nb_nodes, 0, PCTRIE_NB_KINDS * sizeof(*nb_nodes));
+	for (i = 0; i < nb_slots && below[i].len >= 0; i++, depth += PCTRIE_LEVEL_BITS) {
+		kind = path_slot_kind(below, i, depth);
+		if (kind != PCTRIE_NB_KINDS)
+			nb_nodes[kind]++;
+	}
+}
+
+/*
+ * The number of leading bits that a and b share, at most max. Their first
+ * from bits, a multiple of 8, are known to be the same.
+ */
+static unsigned int
+common_bits(const uint8_t *a, const uint8_t *b, unsigned int from, unsigned int max)
+{
+	unsigned int n, nb_same;
+	uint8_t x;
+
+	for (n = from; n < max; n += PCTRIE_LEVEL_BITS) {
+		x = a[n / PCTRIE_LEVEL_BITS] ^ b[n / PCTRIE_LEVEL_BITS];
+		if (x != 0) {
+			/* the bits shared in this byte: the leading zeroes of x, a byte */
+			nb_same = rte_clz32(x) - (32 - CHAR_BIT);
+			return RTE_MIN(n + nb_same, max);
+		}
+	}
+
+	return max;
+}
+
+/*
+ * Turn below[], read from a RIB without the route key/len, into what the RIB
+ * tells with it: the route is within the slots above its end, where it only
+ * shortens the prefix that the routes below have in common.
+ */
+static void
+path_add_route(const struct pctrie_tbl *t, const uint8_t *key, unsigned int len,
+	       unsigned int nb_slots, struct path_below *below)
+{
+	unsigned int depth = t->root_bits;
+	unsigned int i;
+
+	for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
+		if (below[i].len < 0) {
+			below[i].len = len;
+			memcpy(below[i].key, key, sizeof(below[i].key));
+		} else {
+			below[i].len = common_bits(key, below[i].key, depth,
+						   RTE_MIN(len, (unsigned int)below[i].len));
+		}
+	}
+}
 
 /*
  * Count the nodes of the slots on the path of the route key/len, the i-th one
  * at depth root_bits + 8 * i, in one walk of a RIB that does not hold the
- * route: in nb_without[] with the routes of the RIB, in nb_with[] with the
- * route too.
+ * route: in nb_without[] with the routes of the RIB, counting out the skips
+ * the route would start off its path, and in nb_with[] with the route too.
  */
 static void
 count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
@@ -222,48 +364,88 @@ count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t 
 {
 	unsigned int nb_slots = path_slot_count(t, len);
 	struct path_below below[PCTRIE_KEY_MAX];
-	unsigned int depth = t->root_bits;
-	unsigned int i;
 
-	memset(nb_without, 0, PCTRIE_NB_KINDS * sizeof(*nb_without));
-	memset(nb_with, 0, PCTRIE_NB_KINDS * sizeof(*nb_with));
 	rib_path(r, key, t->root_bits, nb_slots, below);
-	for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
-		nb_without[PCTRIE_K_GROUP] += below[i].len >= 0;
-		/* the route goes on below the slots above its end */
-		nb_with[PCTRIE_K_GROUP] += below[i].len >= 0 || depth < len;
-	}
+	count_slots(t, below, nb_slots, nb_without);
+	nb_without[PCTRIE_K_SKIP] -= cut_skips_count(t, r, key, len, below);
+	path_add_route(t, key, len, nb_slots, below);
+	count_slots(t, below, nb_slots, nb_with);
 }
 
 /*
- * Count again from the RIB the nodes of the table of all the routes: every
- * slot on the path of a route is a group. The RIB gives its routes in the
- * order of their prefixes: the routes that go through a slot follow each
- * other, and the slot is counted once.
+ * The length of a route that can end inside a skip: whole bytes, below the
+ * root, above a full key.
+ */
+static bool
+is_inner_len(const struct pctrie_tbl *t, unsigned int len)
+{
+	return len > t->root_bits && len < PCTRIE_LEVEL_BITS * t->key_len &&
+	       len % PCTRIE_LEVEL_BITS == 0;
+}
+
+/*
+ * A route that can end inside a skip: of a length is_inner_len() accepts,
+ * with longer routes below it. A wide skip holds at least one such end.
+ */
+static bool
+is_inner_end(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
+{
+	return is_inner_len(t, rt->len) && rib_next_child(r, rt, NULL) != NULL;
+}
+
+/*
+ * The inner ends there are with the route rt of the RIB and not without it:
+ * the route, and its parent when rt is all the parent has below it.
+ */
+static uint64_t
+inner_ends_count(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
+{
+	void *child = rib_next_child(r, rt, NULL);
+	uint64_t nb = is_inner_len(t, rt->len) && child != NULL;
+	struct route parent;
+
+	if (child == NULL && rib_parent(r, rt->node, &parent) && is_inner_len(t, parent.len) &&
+	    rib_next_child(r, &parent, NULL) == rt->node &&
+	    rib_next_child(r, &parent, rt->node) == NULL)
+		nb++;
+
+	return nb;
+}
+
+/*
+ * Count again from the RIB the nodes of the table of all the routes. The RIB
+ * gives its routes in the order of their prefixes: the routes that go through
+ * a slot follow each other, and the slot is counted once.
  */
 static void
 all_nodes_recount(const struct pctrie_tbl *t, const struct rib *r,
-		  int64_t nb_nodes[PCTRIE_NB_KINDS])
+		  int64_t nb_nodes[PCTRIE_NB_KINDS], uint64_t *nb_inner_ends)
 {
 	/* the key of the route that last counted the i-th slot of a path */
 	uint8_t last[PCTRIE_KEY_MAX][PCTRIE_KEY_MAX];
 	bool counted[PCTRIE_KEY_MAX] = { false };
-	unsigned int i, depth, nb_slots;
+	struct path_below below[PCTRIE_KEY_MAX];
+	unsigned int i, depth, kind, nb_slots;
 	struct route rt;
 	void *node;
 
 	memset(nb_nodes, 0, PCTRIE_NB_KINDS * sizeof(*nb_nodes));
+	*nb_inner_ends = 0;
 	for (node = rib_next(r, NULL); node != NULL; node = rib_next(r, node)) {
 		rib_route(r, node, &rt);
+		*nb_inner_ends += is_inner_end(t, r, &rt);
 		nb_slots = path_slot_count(t, rt.len);
+		rib_path(r, rt.key, t->root_bits, nb_slots, below);
 		depth = t->root_bits;
-		for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
+		for (i = 0; i < nb_slots && below[i].len >= 0; i++, depth += PCTRIE_LEVEL_BITS) {
 			if (counted[i] && memcmp(last[i], rt.key, depth / PCTRIE_LEVEL_BITS) == 0)
 				continue;
 
 			counted[i] = true;
 			memcpy(last[i], rt.key, depth / PCTRIE_LEVEL_BITS);
-			nb_nodes[PCTRIE_K_GROUP]++;
+			kind = path_slot_kind(below, i, depth);
+			if (kind != PCTRIE_NB_KINDS)
+				nb_nodes[kind]++;
 		}
 	}
 }
@@ -300,6 +482,7 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len, uint64_t nh)
 {
 	int64_t nodes_before[PCTRIE_NB_KINDS], nodes_after[PCTRIE_NB_KINDS];
+	uint64_t nb_inner_ends;
 	struct route rt;
 	void *node;
 	int ret;
@@ -321,11 +504,15 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 		return -rte_errno;
 
 	all_nodes_update(t, nodes_before, nodes_after);
+	rib_route(r, node, &rt);
+	nb_inner_ends = inner_ends_count(t, r, &rt);
+	t->pool.nb_inner_ends += nb_inner_ends;
 
 	/* own the nodes of the route */
 	if (path_slot_count(t, len) != 0) {
 		ret = pctrie_pool_reserve(&t->pool);
 		if (ret != 0) {
+			t->pool.nb_inner_ends -= nb_inner_ends;
 			all_nodes_update(t, nodes_after, nodes_before);
 			rib_remove(r, key, len);
 			return ret;
@@ -343,6 +530,7 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	  uint8_t len)
 {
 	int64_t nodes_before[PCTRIE_NB_KINDS], nodes_after[PCTRIE_NB_KINDS];
+	uint64_t nb_inner_ends;
 	struct route rt;
 	void *node;
 
@@ -353,9 +541,11 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	rib_route(r, node, &rt);
 	pctrie_del(t, key, len, leaf_above(t, r, &rt));
 
+	nb_inner_ends = inner_ends_count(t, r, &rt);
 	rib_remove(r, key, len);
 	count_path_nodes(t, r, key, len, nodes_after, nodes_before);
 	all_nodes_update(t, nodes_before, nodes_after);
+	t->pool.nb_inner_ends -= nb_inner_ends;
 
 	return 0;
 }
@@ -435,10 +625,11 @@ static int
 route_audit(const struct pctrie_tbl *t, const struct rib *r, struct pctrie_audit *res)
 {
 	int64_t nb_all[PCTRIE_NB_KINDS];
+	uint64_t nb_inner_ends;
 
-	all_nodes_recount(t, r, nb_all);
+	all_nodes_recount(t, r, nb_all, &nb_inner_ends);
 
-	return pctrie_table_audit(t, nb_all, res);
+	return pctrie_table_audit(t, nb_all, nb_inner_ends, res);
 }
 
 RTE_EXPORT_INTERNAL_SYMBOL(rte_fib_pctrie_audit)
