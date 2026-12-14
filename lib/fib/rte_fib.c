@@ -18,6 +18,7 @@
 #include <rte_fib.h>
 
 #include "dir24_8.h"
+#include "pctrie.h"
 #include "fib_log.h"
 
 RTE_LOG_REGISTER_DEFAULT(fib_logtype, INFO);
@@ -112,6 +113,15 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
 			RTE_FIB_LOOKUP_DEFAULT, !!(fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER));
 		fib->modify = dir24_8_modify;
 		return 0;
+	case RTE_FIB_PCTRIE:
+		RTE_BUILD_BUG_ON(sizeof(conf->pctrie) > sizeof(conf->dir24_8));
+		fib->dp = pctrie_create(dp_name, socket_id, &conf->pctrie,
+					conf->default_nh);
+		if (fib->dp == NULL)
+			return -rte_errno;
+
+		fib->lookup = pctrie_lookup_bulk4;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -165,7 +175,7 @@ rte_fib_create(const char *name, int socket_id, struct rte_fib_conf *conf)
 	/* Check user arguments. */
 	if ((name == NULL) || (conf == NULL) ||	(conf->max_routes < 0) ||
 			(conf->flags & ~RTE_FIB_ALLOWED_FLAGS) ||
-			(conf->type > RTE_FIB_DIR24_8)) {
+			(conf->type > RTE_FIB_PCTRIE)) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -281,6 +291,10 @@ free_dataplane(struct rte_fib *fib)
 		return;
 	case RTE_FIB_DIR24_8:
 		dir24_8_free(fib->dp);
+		return;
+	case RTE_FIB_PCTRIE:
+		pctrie_free(fib->dp);
+		return;
 	default:
 		return;
 	}

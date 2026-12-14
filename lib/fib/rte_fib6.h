@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 
+#include <rte_fib_pctrie.h>
 #include <rte_ip6.h>
 #include <rte_rcu_qsbr.h>
 
@@ -46,7 +47,8 @@ enum rte_fib6_qsbr_mode {
 /** Type of FIB struct */
 enum rte_fib6_type {
 	RTE_FIB6_DUMMY,		/**< RIB6 tree based FIB */
-	RTE_FIB6_TRIE		/**< TRIE based fib  */
+	RTE_FIB6_TRIE,		/**< TRIE based fib  */
+	RTE_FIB6_PCTRIE		/**< Path-compressed trie based FIB, see rte_fib_pctrie.h */
 };
 
 /** Modify FIB function */
@@ -91,6 +93,8 @@ struct rte_fib6_conf {
 			enum rte_fib_trie_nh_sz nh_sz;
 			uint32_t	num_tbl8;
 		} trie;
+		/** Configuration of RTE_FIB6_PCTRIE: zeroes give the defaults. */
+		struct rte_fib_pctrie_conf pctrie;
 	};
 };
 

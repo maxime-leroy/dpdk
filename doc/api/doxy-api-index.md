@@ -159,7 +159,8 @@ The public API headers are grouped by topics:
   [RIB IPv4](@ref rte_rib.h),
   [RIB IPv6](@ref rte_rib6.h),
   [FIB IPv4](@ref rte_fib.h),
-  [FIB IPv6](@ref rte_fib6.h)
+  [FIB IPv6](@ref rte_fib6.h),
+  [FIB path-compressed trie](@ref rte_fib_pctrie.h)
 
 - **hashes**:
   [hash](@ref rte_hash.h),
