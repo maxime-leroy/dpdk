@@ -356,6 +356,8 @@ rte_fib6_select_lookup(struct rte_fib6 *fib,
 			return -EINVAL;
 		fib->lookup = fn;
 		return 0;
+	case RTE_FIB6_PCTRIE:
+		return type == RTE_FIB6_LOOKUP_DEFAULT ? 0 : -EINVAL;
 	default:
 		return -EINVAL;
 	}

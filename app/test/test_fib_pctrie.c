@@ -12,6 +12,7 @@
 #include <rte_fib.h>
 #include <rte_fib6.h>
 #include <rte_fib_pctrie.h>
+#include <rte_ip.h>
 #include <rte_ip6.h>
 
 #include "pctrie.h"
@@ -19,6 +20,11 @@
 
 #define KEY_MAX         RTE_IPV6_ADDR_SIZE
 #define DEF_NH          7
+/* Addresses of a bulk lookup: more than its prefetch distance. */
+#define BULK_PROBES     40
+/* What a lookup must leave after the next hops it writes. */
+#define GUARD_BYTE      0xa5
+#define GUARD_WORD      (UINT64_C(0x0101010101010101) * GUARD_BYTE)
 #define POOL_SIZE       (64 * 1024)     /* kB */
 
 /* A FIB of either family behind one set of helpers. */
@@ -72,6 +78,18 @@ tfib_create_conf(struct tfib *f, const char *name, bool v6,
 	return f->fib != NULL ? 0 : -rte_errno;
 }
 
+static int
+tfib_create(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
+	    uint32_t max_size, uint64_t def_nh)
+{
+	struct rte_fib_pctrie_conf pconf = {
+		.max_size = max_size,
+		.root_bits = root_bits,
+	};
+
+	return tfib_create_conf(f, name, v6, &pconf, def_nh);
+}
+
 static void
 tfib_free(struct tfib *f)
 {
@@ -121,6 +139,7 @@ static int
 test_invalid(void)
 {
 	struct rte_fib_pctrie_conf pconf = { .max_size = RTE_FIB_PCTRIE_MIN_SIZE - 1 };
+	struct tfib f;
 
 	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with too small a pool");
 	pconf.max_size = POOL_SIZE;
@@ -137,6 +156,55 @@ test_invalid(void)
 	pconf.root_bits = 0;
 	TEST_ASSERT(tfib_refused(&pconf, PCTRIE_MAX_NH + 1),
 		    "FIB created with too large a default next hop");
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 0, POOL_SIZE, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_EQUAL(rte_fib_select_lookup(f.fib,
+						RTE_FIB_LOOKUP_DIR24_8_SCALAR_MACRO), -EINVAL,
+			  "DIR24_8 lookup selected");
+	TEST_ASSERT_SUCCESS(rte_fib_select_lookup(f.fib, RTE_FIB_LOOKUP_DEFAULT),
+			    "default lookup refused");
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/* A bulk lookup of any size writes all its next hops and no more. */
+static int
+test_bulk(void)
+{
+	struct rte_ipv6_addr a6[BULK_PROBES];
+	uint64_t nh[BULK_PROBES + 1];
+	uint32_t ip4[BULK_PROBES];
+	struct tfib f4, f6;
+	unsigned int n, i;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f4, "pctrie_bulk4", false, 24, POOL_SIZE,
+					DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_bulk6", true, 16, POOL_SIZE,
+					DEF_NH), "FIB create failed");
+	for (i = 0; i < RTE_DIM(ip4); i++) {
+		ip4[i] = RTE_IPV4(10 + i % 2, i, i, i);
+		memset(a6[i].a, i, sizeof(a6[i].a));
+	}
+
+	for (n = 0; n <= RTE_DIM(ip4); n++) {
+		memset(nh, GUARD_BYTE, sizeof(nh));
+		rte_fib_lookup_bulk(f4.fib, ip4, nh, n);
+		for (i = 0; i < n; i++)
+			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv4 address %u of %u", i, n);
+		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
+				  "IPv4 bulk of %u wrote too far", n);
+		memset(nh, GUARD_BYTE, sizeof(nh));
+		rte_fib6_lookup_bulk(f6.fib, a6, nh, n);
+		for (i = 0; i < n; i++)
+			TEST_ASSERT_EQUAL(nh[i], DEF_NH, "IPv6 address %u of %u", i, n);
+		TEST_ASSERT_EQUAL(nh[n], GUARD_WORD,
+				  "IPv6 bulk of %u wrote too far", n);
+	}
+
+	tfib_free(&f4);
+	tfib_free(&f6);
 
 	return TEST_SUCCESS;
 }
@@ -180,6 +248,7 @@ static struct unit_test_suite fib_pctrie_tests = {
 	.teardown = NULL,
 	.unit_test_cases = {
 		TEST_CASE(test_invalid),
+		TEST_CASE(test_bulk),
 		TEST_CASE(test_defaults),
 		TEST_CASES_END()
 	}
