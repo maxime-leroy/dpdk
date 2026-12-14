@@ -14,7 +14,8 @@
  * A next hop takes 54 bits: the creation of such a FIB with a larger default
  * next hop and the add of a route with a larger next hop fail with EINVAL.
  *
- * No lookup may run on such a FIB while it is updated.
+ * No lookup may run on such a FIB while it is updated: a node removed by an
+ * update is free again at once, and may be reused.
  */
 
 #include <stdint.h>

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -33,6 +34,7 @@ struct rib {
 };
 
 struct route {
+	void *node;
 	uint8_t key[PCTRIE_KEY_MAX];
 	uint8_t len;
 	uint64_t nh;
@@ -51,6 +53,7 @@ static void
 rib_route(const struct rib *r, void *node, struct route *rt)
 {
 	memset(rt, 0, sizeof(*rt));
+	rt->node = node;
 	if (r->v6 != NULL) {
 		struct rte_ipv6_addr ip;
 
@@ -124,6 +127,20 @@ rib_set_nh(const struct rib *r, void *node, uint64_t nh)
 		rte_rib_set_nh(node, nh);
 	else
 		rte_rib6_set_nh(node, nh);
+}
+
+static bool
+rib_parent(const struct rib *r, void *node, struct route *parent)
+{
+	void *p = r->v6 == NULL ? (void *)rte_rib_lookup_parent(node) :
+		  (void *)rte_rib6_lookup_parent(node);
+
+	if (p == NULL)
+		return false;
+
+	rib_route(r, p, parent);
+
+	return true;
 }
 
 /* What the RIB tells about one slot on the path of a key. */
@@ -209,6 +226,18 @@ all_nodes_update(struct pctrie_tbl *t, const int64_t nb_more[PCTRIE_NB_KINDS], i
 		t->pool.counts[kind].nb_all += sign * nb_more[kind];
 }
 
+/* Return the leaf of the route above a route, or of the default. */
+static uint64_t
+leaf_above(const struct pctrie_tbl *t, const struct rib *r, const struct route *rt)
+{
+	struct route parent;
+
+	if (!rib_parent(r, rt->node, &parent))
+		return PCTRIE_LEAF(t->def_nh, PCTRIE_NO_ROUTE);
+
+	return PCTRIE_LEAF(parent.nh, parent.len);
+}
+
 /*
  * Add a route to the RIB, or change its next hop. Only the RIB and the pool
  * can fail, before the table changes.
@@ -255,6 +284,40 @@ route_add(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	return 0;
 }
 
+/* Delete a route from the RIB. Only a route that the RIB lacks fails. */
+static int
+route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+	  uint8_t len)
+{
+	int64_t nb_more[PCTRIE_NB_KINDS];
+	struct route rt;
+	void *node;
+
+	node = rib_find(r, key, len);
+	if (node == NULL)
+		return -ENOENT;
+
+	rib_route(r, node, &rt);
+	pctrie_del(t, key, len, leaf_above(t, r, &rt));
+
+	rib_remove(r, key, len);
+	count_path_nodes(t, r, key, len, nb_more);
+	all_nodes_update(t, nb_more, -1);
+
+	return 0;
+}
+
+/* Apply one update. */
+static int
+route_update(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
+	     uint8_t len, bool add, uint64_t nh)
+{
+	if (add)
+		return route_add(t, r, key, len, nh);
+
+	return route_del(t, r, key, len);
+}
+
 int
 pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
 	       uint64_t next_hop, int op)
@@ -276,9 +339,9 @@ pctrie4_modify(struct rte_fib *fib, uint32_t ip, uint8_t depth,
 		if (next_hop > PCTRIE_MAX_NH)
 			return -EINVAL;
 
-		return route_add(t, &r, key, depth, next_hop);
+		return route_update(t, &r, key, depth, true, next_hop);
 	case RTE_FIB_DEL:
-		return -ENOTSUP;
+		return route_update(t, &r, key, depth, false, 0);
 	}
 
 	return -EINVAL;
@@ -306,9 +369,9 @@ pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
 		if (next_hop > PCTRIE_MAX_NH)
 			return -EINVAL;
 
-		return route_add(t, &r, key.a, depth, next_hop);
+		return route_update(t, &r, key.a, depth, true, next_hop);
 	case RTE_FIB6_DEL:
-		return -ENOTSUP;
+		return route_update(t, &r, key.a, depth, false, 0);
 	}
 
 	return -EINVAL;
