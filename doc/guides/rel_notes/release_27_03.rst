@@ -55,6 +55,13 @@ New Features
      Also, make sure to start the actual text at the margin.
      =======================================================
 
+* **Added deferred free list to the RCU library.**
+
+  Added the ``rte_rcu_qsbr_list_*`` API: a list of removed objects
+  waiting for their readers, chained through a link embedded in the objects.
+  It has no size limit, so adding an object never fails,
+  and the objects removed by one update share a single grace period.
+
 
 Removed Items
 -------------
