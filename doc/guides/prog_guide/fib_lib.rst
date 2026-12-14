@@ -195,8 +195,24 @@ It fails with ``-ENOSPC`` when the FIB is at its limit,
 and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
 Deletes and next hop changes never fail for lack of memory.
 
-A node removed by an update is free again before the update returns,
-and may be reused: no lookup may run on the FIB while it is updated.
+With an RCU QSBR variable attached by ``rte_fib_rcu_qsbr_add()``
+or ``rte_fib6_rcu_qsbr_add()``, the nodes removed by an update wait
+in a deferred free list of the RCU library until the readers report
+a quiescent state, and are never dropped.
+A later update takes them back.
+When an update lacks free nodes and the FIB cannot take a chunk
+(it is at its limit, or the memory cannot be taken),
+the update blocks until the readers report a quiescent state
+and the removed nodes are free again,
+also in the ``RTE_FIB_QSBR_MODE_DQ`` mode.
+The ``dq_size``, ``reclaim_thd`` and ``reclaim_max`` fields are not used.
+An update may wait for the readers, whatever the RCU mode:
+the thread that updates a FIB must not be an online reader
+of its RCU QSBR variable.
+
+Without an RCU QSBR variable, a node removed by an update
+is free again before the update returns, and may be reused:
+no lookup may run on the FIB while it is updated.
 
 
 Use cases

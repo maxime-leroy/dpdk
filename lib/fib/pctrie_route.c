@@ -550,15 +550,28 @@ route_del(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	return 0;
 }
 
-/* Apply one update. */
+/*
+ * Apply one update. The nodes it removed wait for the lookups together,
+ * and are free when it returns if no lookup is declared or if the FIB waits
+ * for its lookups. Those of earlier updates are taken back once their
+ * lookups are done.
+ */
 static int
 route_update(struct pctrie_tbl *t, const struct rib *r, const uint8_t *key,
 	     uint8_t len, bool add, uint64_t nh)
 {
-	if (add)
-		return route_add(t, r, key, len, nh);
+	int ret;
 
-	return route_del(t, r, key, len);
+	pctrie_pool_update_begin(&t->pool);
+
+	if (add)
+		ret = route_add(t, r, key, len, nh);
+	else
+		ret = route_del(t, r, key, len);
+
+	pctrie_pool_update_end(&t->pool);
+
+	return ret;
 }
 
 int

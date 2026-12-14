@@ -374,6 +374,13 @@ rte_fib6_rcu_qsbr_add(struct rte_fib6 *fib, struct rte_fib6_rcu_config *cfg)
 	switch (fib->type) {
 	case RTE_FIB6_TRIE:
 		return trie_rcu_qsbr_add(fib->dp, cfg, fib->name);
+	case RTE_FIB6_PCTRIE:
+		if (cfg->mode != RTE_FIB6_QSBR_MODE_DQ &&
+		    cfg->mode != RTE_FIB6_QSBR_MODE_SYNC)
+			return -EINVAL;
+
+		return pctrie_rcu_qsbr_add(fib->dp, cfg->v,
+					   cfg->mode == RTE_FIB6_QSBR_MODE_SYNC);
 	default:
 		return -ENOTSUP;
 	}
