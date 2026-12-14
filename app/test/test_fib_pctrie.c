@@ -2264,9 +2264,9 @@ test_del_groups_to_skips(void)
  * byte order, the routes still in host byte order.
  */
 static int
-test_network_order(void)
+network_order(uint8_t root_bits)
 {
-	struct rte_fib_pctrie_conf pconf = { .max_size = POOL_SIZE };
+	struct rte_fib_pctrie_conf pconf = { .max_size = POOL_SIZE, .root_bits = root_bits };
 	struct rte_fib_conf conf = {
 		.type = RTE_FIB_PCTRIE,
 		.default_nh = DEF_NH,
@@ -2275,10 +2275,10 @@ test_network_order(void)
 		.pctrie = pconf,
 	};
 	const uint32_t probe[] = {
-		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),        /* the /16, in the root */
-		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),        /* the /32, in the group */
-		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),      /* the /25, in the group */
-		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32, a skip */
+		RTE_BE32(RTE_IPV4(10, 1, 2, 3)),        /* the /16 */
+		RTE_BE32(RTE_IPV4(10, 1, 9, 7)),        /* the /32, in the last group */
+		RTE_BE32(RTE_IPV4(10, 1, 9, 130)),      /* the /25, in the last group */
+		RTE_BE32(RTE_IPV4(10, 2, 0, 9)),        /* the lone /32 */
 		RTE_BE32(RTE_IPV4(11, 0, 0, 1)),        /* no route */
 	};
 	const uint64_t want[] = { 1, 2, 3, 4, DEF_NH };
@@ -2315,7 +2315,18 @@ test_network_order(void)
 	return TEST_SUCCESS;
 }
 
-/* A bulk lookup of any size writes all its next hops and no more. */
+/* The IPv4 lookups are built for each root size and byte order. */
+static int
+test_network_order(void)
+{
+	TEST_ASSERT_SUCCESS(network_order(8), "root 8");
+	TEST_ASSERT_SUCCESS(network_order(16), "root 16");
+	TEST_ASSERT_SUCCESS(network_order(24), "root 24");
+
+	return TEST_SUCCESS;
+}
+
+/* A bulk lookup of any size, shorter and longer than the prefetch distance. */
 static int
 test_bulk(void)
 {
