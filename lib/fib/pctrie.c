@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -77,4 +78,10 @@ pctrie_free(void *dp)
 
 	pctrie_pool_free(&t->pool);
 	rte_free(t);
+}
+
+int
+pctrie_rcu_qsbr_add(struct pctrie_tbl *t, struct rte_rcu_qsbr *v, bool sync)
+{
+	return pctrie_pool_rcu_qsbr_add(&t->pool, v, sync);
 }

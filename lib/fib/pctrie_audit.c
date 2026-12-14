@@ -18,11 +18,15 @@
 
 /* Walk of a whole table, for the unit tests. */
 
-/* Return the number of nodes of that kind in the table: those not free. */
+/*
+ * Return the number of nodes of that kind in the table: those neither free nor
+ * waiting for the lookups.
+ */
 static uint64_t
 pool_used_count(const struct pctrie_pool *p, unsigned int kind)
 {
-	return fib_chunks_obj_count(&p->allocs[kind]) - fib_chunks_free_obj_count(&p->allocs[kind]);
+	return fib_chunks_obj_count(&p->allocs[kind]) -
+	       fib_chunks_free_obj_count(&p->allocs[kind]) - p->counts[kind].nb_waiting;
 }
 
 struct audit_ctx {
@@ -338,6 +342,7 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
 		[PCTRIE_K_SKIP] = nb_all_groups + nb_all_skips,
 		[PCTRIE_K_WIDE_SKIP] = p->nb_inner_ends,
 	};
+	uint64_t nb_waiting = 0;
 	unsigned int kind;
 
 	/* the counters of all the routes match the RIB */
@@ -368,7 +373,12 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
 		      "%" PRIu64 " nodes of kind %u owned, %" PRIu64
 		      " needed for all the routes: updates may fail",
 		      fib_chunks_obj_count(&p->allocs[kind]), kind, nb_needed[kind]);
+		nb_waiting += p->counts[kind].nb_waiting;
 	}
+
+	CHECK(ctx, res->nb_waiting == nb_waiting,
+	      "%" PRIu64 " nodes waiting, %" PRIu64 " counted by the pool",
+	      res->nb_waiting, nb_waiting);
 }
 
 int
@@ -396,6 +406,7 @@ pctrie_table_audit(const struct pctrie_tbl *t, const int64_t nb_all[PCTRIE_NB_KI
 	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
 		audit_free_nodes(&ctx, kind);
 
+	ctx.res.nb_waiting = rte_rcu_qsbr_list_count(&p->wait);
 	ctx.res.nb_free_groups = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_GROUP]);
 	ctx.res.nb_free_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_SKIP]);
 	ctx.res.nb_free_wide_skips = fib_chunks_free_obj_count(&p->allocs[PCTRIE_K_WIDE_SKIP]);
