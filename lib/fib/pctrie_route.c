@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <eal_export.h>
 #include <rte_common.h>
 #include <rte_debug.h>
 #include <rte_errno.h>
@@ -143,6 +144,16 @@ rib_parent(const struct rib *r, void *node, struct route *parent)
 	return true;
 }
 
+static void *
+rib_next(const struct rib *r, void *last)
+{
+	if (r->v6 == NULL)
+		return rte_rib_get_nxt(r->v4, 0, 0, last, RTE_RIB_GET_NXT_ALL);
+
+	return rte_rib6_get_nxt(r->v6, &(struct rte_ipv6_addr){0}, 0, last,
+				RTE_RIB6_GET_NXT_ALL);
+}
+
 /* What the RIB tells about one slot on the path of a key. */
 struct path_below {
 	/*
@@ -214,6 +225,39 @@ count_path_nodes(const struct pctrie_tbl *t, const struct rib *r, const uint8_t 
 	rib_path(r, key, t->root_bits, nb_slots, below);
 	for (i = 0; i < nb_slots; i++)
 		nb_more[PCTRIE_K_GROUP] += below[i].len < 0;
+}
+
+/*
+ * Count again from the RIB the nodes of the table of all the routes: every
+ * slot on the path of a route is a group. The RIB gives its routes in the
+ * order of their prefixes: the routes that go through a slot follow each
+ * other, and the slot is counted once.
+ */
+static void
+all_nodes_recount(const struct pctrie_tbl *t, const struct rib *r,
+		  int64_t nb_nodes[PCTRIE_NB_KINDS])
+{
+	/* the key of the route that last counted the i-th slot of a path */
+	uint8_t last[PCTRIE_KEY_MAX][PCTRIE_KEY_MAX];
+	bool counted[PCTRIE_KEY_MAX] = { false };
+	unsigned int i, depth, nb_slots;
+	struct route rt;
+	void *node;
+
+	memset(nb_nodes, 0, PCTRIE_NB_KINDS * sizeof(*nb_nodes));
+	for (node = rib_next(r, NULL); node != NULL; node = rib_next(r, node)) {
+		rib_route(r, node, &rt);
+		nb_slots = path_slot_count(t, rt.len);
+		depth = t->root_bits;
+		for (i = 0; i < nb_slots; i++, depth += PCTRIE_LEVEL_BITS) {
+			if (counted[i] && memcmp(last[i], rt.key, depth / PCTRIE_LEVEL_BITS) == 0)
+				continue;
+
+			counted[i] = true;
+			memcpy(last[i], rt.key, depth / PCTRIE_LEVEL_BITS);
+			nb_nodes[PCTRIE_K_GROUP]++;
+		}
+	}
 }
 
 /* The table of all the routes gets the nodes of a route (sign 1) or loses them (-1). */
@@ -375,4 +419,33 @@ pctrie6_modify(struct rte_fib6 *fib, const struct rte_ipv6_addr *ip,
 	}
 
 	return -EINVAL;
+}
+
+/* Audit a table, with the counts of the nodes of all the routes recounted from the RIB. */
+static int
+route_audit(const struct pctrie_tbl *t, const struct rib *r, struct pctrie_audit *res)
+{
+	int64_t nb_all[PCTRIE_NB_KINDS];
+
+	all_nodes_recount(t, r, nb_all);
+
+	return pctrie_table_audit(t, nb_all, res);
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_fib_pctrie_audit)
+int
+rte_fib_pctrie_audit(struct rte_fib *fib, struct pctrie_audit *res)
+{
+	struct rib r = { .v4 = rte_fib_get_rib(fib) };
+
+	return route_audit(rte_fib_get_dp(fib), &r, res);
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_fib6_pctrie_audit)
+int
+rte_fib6_pctrie_audit(struct rte_fib6 *fib, struct pctrie_audit *res)
+{
+	struct rib r = { .v6 = rte_fib6_get_rib(fib) };
+
+	return route_audit(rte_fib6_get_dp(fib), &r, res);
 }

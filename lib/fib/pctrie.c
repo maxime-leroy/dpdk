@@ -17,7 +17,8 @@
 
 struct pctrie_tbl *
 pctrie_create(const char *name, int socket_id,
-	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh)
+	      const struct rte_fib_pctrie_conf *conf, uint8_t key_len,
+	      uint64_t def_nh)
 {
 	/* in bytes, as much as a size_t holds */
 	uint64_t max_size = RTE_MIN((uint64_t)conf->max_size * PCTRIE_BYTES_PER_KB, SIZE_MAX);
@@ -57,6 +58,7 @@ pctrie_create(const char *name, int socket_id,
 	t->root_bits = root_bits;
 	t->root_shift = PCTRIE_ROOT_WORD_BITS - root_bits;
 	t->root_bytes = root_bits / PCTRIE_LEVEL_BITS;
+	t->key_len = key_len;
 	t->def_nh = def_nh;
 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
 		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
