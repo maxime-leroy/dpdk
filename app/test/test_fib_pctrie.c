@@ -320,6 +320,20 @@ tfib_digest(struct tfib *f, uint64_t *digest)
 	return TEST_SUCCESS;
 }
 
+/* A FIB that writes every route, even the ones with the next hop of their covering route. */
+static int
+tfib_create_all(struct tfib *f, const char *name, bool v6, uint8_t root_bits,
+		uint32_t max_size, uint64_t def_nh)
+{
+	struct rte_fib_pctrie_conf pconf = {
+		.max_size = max_size,
+		.flags = RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION,
+		.root_bits = root_bits,
+	};
+
+	return tfib_create_conf(f, name, v6, &pconf, def_nh);
+}
+
 /* tbl8 groups of the DIR24_8 and TRIE FIBs that the results are compared with */
 #define REF_TBL8        (1 << 14)
 
@@ -357,6 +371,27 @@ tfib_create_ref(struct tfib *f, const char *name, bool v6, uint64_t def_nh)
 	}
 
 	return f->fib != NULL ? 0 : -rte_errno;
+}
+
+/*
+ * A FIB counts, for all its routes, the nodes that a shadow FIB holding the
+ * same routes and writing them all has in its table. The check of the shadow
+ * itself compares its count with its table.
+ */
+static int
+tfib_match_shadow(struct tfib *f, struct tfib *shadow)
+{
+	struct pctrie_audit audit, shadow_audit;
+
+	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "audit failed");
+	TEST_ASSERT_SUCCESS(tfib_audit(shadow, &shadow_audit), "shadow audit failed");
+	TEST_ASSERT(audit.nb_all_groups == shadow_audit.nb_groups &&
+		    audit.nb_all_skips == shadow_audit.nb_skips,
+		    "%" PRIu64 " groups and %" PRIu64 " skips counted for all the routes, "
+		    "%" PRIu64 " and %" PRIu64 " in the shadow table",
+		    audit.nb_all_groups, audit.nb_all_skips,
+		    shadow_audit.nb_groups, shadow_audit.nb_skips);
+	return TEST_SUCCESS;
 }
 
 static bool
@@ -499,7 +534,7 @@ test_invalid(void)
 
 	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with too small a pool");
 	pconf.max_size = POOL_SIZE;
-	pconf.flags = 1;
+	pconf.flags = RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION << 1;
 	TEST_ASSERT(tfib_refused(&pconf, DEF_NH), "FIB created with an unknown flag");
 	pconf.flags = 0;
 	pconf.reserved[0] = 1;
@@ -789,7 +824,9 @@ test_wide_skip(void)
 {
 	const struct route host = route("20010db8111122223333444455556666", 128, 1);
 	const struct route r64b = route("20010db811112222", 64, 4);
+	const struct route r64h = route("20010db811112222", 64, 2);
 	const struct route r64 = route("20010db811112222", 64, 3);
+	const struct route r48c = route("20010db81111", 48, 5);
 	const struct route r48 = route("20010db81111", 48, 2);
 	const struct route v4host = route("0a010203", 32, 1);
 	const struct route v4r16 = route("0a01", 16, 2);
@@ -826,6 +863,17 @@ test_wide_skip(void)
 	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "host alone again");
 	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "host alone again");
 	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), DEF_NH, "the /64 is gone");
+
+	/* a hidden route does not make the skip wide, but the pool owns it */
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r64h), "add failed");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r48), "add failed");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "a /64 hidden by the /48");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, &r48c), "next hop change failed");
+	TEST_ASSERT_SUCCESS(expect_wide(&f, 1, 2), "the /64 shown");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 6, 0x23), 5, "in the /48 only");
+	TEST_ASSERT_EQUAL(lookup_byte(&f, k, 9, 0x34), 2, "in the /64");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r48), "delete failed");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r64h), "delete failed");
 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &host), "delete failed");
 	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
 	TEST_ASSERT_SUCCESS(expect_wide(&f, 0, 0), "empty");
@@ -989,9 +1037,33 @@ test_order_independence(void)
 	return TEST_SUCCESS;
 }
 
-/* Addresses looked up after each operation, the first ones next to a route. */
+/* The addresses around each route of a set give the next hop of their longest match. */
+static int
+prefix_lookups_ok(struct tfib *f, const struct route *set, unsigned int n)
+{
+	uint8_t probes[PREFIX_PROBES][KEY_MAX];
+	unsigned int i, k, nb_probes;
+
+	for (i = 0; i < n; i++) {
+		nb_probes = prefix_probes(&set[i], f->key_len, probes);
+		for (k = 0; k < nb_probes; k++)
+			TEST_ASSERT_EQUAL(tfib_lookup(f, probes[k]),
+					  longest(set, n, probes[k], DEF_NH),
+					  "wrong next hop near route %u", i);
+	}
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * Addresses looked up after each operation: around the route of the
+ * operation, next to other routes, then anywhere.
+ */
 #define PROBES          16
 #define PROBES_NEAR     6
+
+/* Operations between two lookups around every route. */
+#define PROBES_ALL_EVERY        256
 
 /*
  * Random adds, deletes and next hop changes. Every lookup, alone or in bulk,
@@ -1007,14 +1079,16 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 	/* the probes, then the same in the reverse order */
 	uint8_t a[2 * PROBES][KEY_MAX];
 	uint64_t want[2 * PROBES], nh[2 * PROBES];
-	unsigned int i, op, probe;
-	struct tfib f;
+	unsigned int i, op, probe, nb_around;
+	struct tfib f, shadow;
 
 	gen_routes(routes, n, v6 ? 16 : 4);
 
 	/* no limit: the memory grows during the operations */
 	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_random", v6, root_bits, 0,
 					DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create_all(&shadow, "pctrie_shadow", v6, root_bits, 0,
+					    DEF_NH), "FIB create failed");
 
 	for (op = 0; op < ops; op++) {
 		struct route *r = &routes[rte_rand() % n];
@@ -1023,15 +1097,23 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 			/* few next hops: many routes have the one above them */
 			r->nh = 1 + rte_rand() % 3;
 			TEST_ASSERT_SUCCESS(tfib_add_route(&f, r), "add failed");
+			TEST_ASSERT_SUCCESS(tfib_add_route(&shadow, r), "add failed");
 			r->in = true;
 		} else {
 			TEST_ASSERT_SUCCESS(tfib_del_route(&f, r), "delete failed");
+			TEST_ASSERT_SUCCESS(tfib_del_route(&shadow, r), "delete failed");
 			r->in = false;
 		}
 
 		if ((op + 1) % audit_every == 0 || op + 1 == ops)
-			TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "after %u operations", op + 1);
-		for (probe = 0; probe < PROBES; probe++) {
+			TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow),
+					    "after %u operations", op + 1);
+		if ((op + 1) % PROBES_ALL_EVERY == 0 || op + 1 == ops)
+			TEST_ASSERT_SUCCESS(prefix_lookups_ok(&f, routes, n),
+					    "after %u operations", op + 1);
+
+		nb_around = prefix_probes(r, f.key_len, a);
+		for (probe = nb_around; probe < PROBES; probe++) {
 			uint8_t *key = a[probe];
 
 			memset(key, 0, KEY_MAX);
@@ -1042,10 +1124,16 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 			} else {
 				key_random(key, f.key_len);
 			}
+		}
+
+		for (probe = 0; probe < PROBES; probe++) {
+			uint8_t *key = a[probe];
 
 			want[probe] = longest(routes, n, key, DEF_NH);
 			TEST_ASSERT_EQUAL(tfib_lookup(&f, key), want[probe],
 					  "lookup differs from the longest match");
+			TEST_ASSERT_EQUAL(tfib_lookup(&shadow, key), want[probe],
+					  "shadow lookup differs from the longest match");
 			memcpy(a[2 * PROBES - 1 - probe], key, KEY_MAX);
 			want[2 * PROBES - 1 - probe] = want[probe];
 		}
@@ -1055,6 +1143,10 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 		for (probe = 0; probe < 2 * PROBES - 1; probe++)
 			TEST_ASSERT_EQUAL(nh[probe], want[probe],
 					  "bulk lookup differs from the longest match");
+		tfib_lookup_bulk(&shadow, a, nh, 2 * PROBES - 1);
+		for (probe = 0; probe < 2 * PROBES - 1; probe++)
+			TEST_ASSERT_EQUAL(nh[probe], want[probe],
+					  "shadow bulk lookup differs from the longest match");
 	}
 
 	for (i = 0; i < n; i++) {
@@ -1062,11 +1154,15 @@ random_ops(bool v6, uint8_t root_bits, unsigned int n, unsigned int ops,
 			continue;
 
 		TEST_ASSERT_SUCCESS(tfib_del_route(&f, &routes[i]), "delete failed");
+		TEST_ASSERT_SUCCESS(tfib_del_route(&shadow, &routes[i]), "delete failed");
 		routes[i].in = false;
 	}
 
 	TEST_ASSERT_SUCCESS(tfib_expect_empty(&f), "nodes left in an empty table");
+	TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow), "empty");
+	TEST_ASSERT_SUCCESS(tfib_expect_empty(&shadow), "nodes left in the shadow");
 	tfib_free(&f);
+	tfib_free(&shadow);
 
 	return TEST_SUCCESS;
 }
@@ -1107,8 +1203,8 @@ test_random_quick(void)
 
 /*
  * The same random updates applied to this FIB and to a DIR24_8 or TRIE FIB
- * give the same next hops, and the audit recounts the nodes of all the routes
- * from the RIB.
+ * give the same next hops, routes with the next hop of their covering route
+ * included, and the audit recounts the nodes of all the routes from the RIB.
  */
 static int
 cross_check(bool v6, unsigned int n, unsigned int ops, unsigned int audit_every)
@@ -2413,7 +2509,7 @@ count_pairs(bool v6)
 	unsigned int n = universe(u, v6), i, j, k;
 	struct tfib f;
 
-	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, v6, 8, 0, DEF_NH),
+	TEST_ASSERT_SUCCESS(tfib_create_all(&f, __func__, v6, 8, 0, DEF_NH),
 			    "FIB create failed");
 	for (i = 0; i < n; i++) {
 		for (j = 0; j < n; j++) {
@@ -2452,9 +2548,9 @@ test_count_pairs(void)
 
 /*
  * Random sets of up to 6 prefixes of the universe, with two next hops,
- * added and deleted in random orders: the count of the nodes of all the
- * routes is checked against the table, and the FIB answers the longest match
- * at the bounds of every prefix of the set.
+ * added and deleted in random orders: the FIB that hides routes counts the
+ * nodes of the shadow FIB that writes them all, and both answer the longest
+ * match at the bounds of every prefix of the set.
  */
 static int
 count_sets(bool v6, unsigned int rounds)
@@ -2462,11 +2558,13 @@ count_sets(bool v6, unsigned int rounds)
 	static struct route u[UNIVERSE_MAX];
 	unsigned int n = universe(u, v6), round, i, k, size, nb_probes;
 	uint8_t probes[PREFIX_PROBES][KEY_MAX];
+	struct tfib f, shadow;
 	struct route set[6];
-	struct tfib f;
 
 	TEST_ASSERT_SUCCESS(tfib_create(&f, "pctrie_sets", v6, 8, 0, DEF_NH),
 			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create_all(&shadow, "pctrie_sets_shadow", v6, 8, 0,
+					    DEF_NH), "FIB create failed");
 	for (round = 0; round < rounds; round++) {
 		size = 2 + rte_rand() % 5;
 		for (i = 0; i < size; i++) {
@@ -2491,14 +2589,17 @@ count_sets(bool v6, unsigned int rounds)
 					continue;
 			} else if (r->in) {
 				TEST_ASSERT_SUCCESS(tfib_del_route(&f, r), "del");
+				TEST_ASSERT_SUCCESS(tfib_del_route(&shadow, r), "del");
 				r->in = false;
-				TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "round %u", round);
+				TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow),
+						    "round %u", round);
 				continue;
 			}
 
 			TEST_ASSERT_SUCCESS(tfib_add_route(&f, r), "add");
+			TEST_ASSERT_SUCCESS(tfib_add_route(&shadow, r), "add");
 			r->in = true;
-			TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "round %u", round);
+			TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow), "round %u", round);
 		}
 
 		for (i = 0; i < size; i++) {
@@ -2514,13 +2615,16 @@ count_sets(bool v6, unsigned int rounds)
 				continue;
 
 			TEST_ASSERT_SUCCESS(tfib_del_route(&f, &set[i]), "del");
-			TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "round %u", round);
+			TEST_ASSERT_SUCCESS(tfib_del_route(&shadow, &set[i]), "del");
+			TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow), "round %u",
+					    round);
 		}
 
 		TEST_ASSERT_SUCCESS(tfib_expect_empty(&f), "empty");
 	}
 
 	tfib_free(&f);
+	tfib_free(&shadow);
 
 	return TEST_SUCCESS;
 }
@@ -2531,6 +2635,153 @@ test_count_sets(void)
 	rte_srand(RAND_SEED);
 	TEST_ASSERT_SUCCESS(count_sets(false, 30000), "IPv4");
 	TEST_ASSERT_SUCCESS(count_sets(true, 30000), "IPv6");
+	return TEST_SUCCESS;
+}
+
+/* The routes of a set, with their next hops, give these lookups. */
+static int
+lookups_ok(struct tfib *f, const struct route *set, unsigned int n)
+{
+	TEST_ASSERT_SUCCESS(tfib_audit(f, NULL), "audit failed");
+
+	return prefix_lookups_ok(f, set, n);
+}
+
+/*
+ * A route with the next hop of its covering route is not written, and shows
+ * again when the covering route changes its next hop or goes.
+ */
+static int
+test_hide(void)
+{
+	struct route set[] = {
+		route("20010db8", 32, 1),                               /* a */
+		route("20010db8aaaa", 48, 1),                           /* b, below a */
+		route("20010db8aaaabbbb", 64, 1),                       /* c, below b */
+		route("20010db8aaaabbbb0000000000000001", 128, 2),      /* d, below c */
+	};
+	struct route *a = &set[0], *b = &set[1], *c = &set[2], *d = &set[3];
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	a->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "a");
+	b->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, b), "add b");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "b hidden");
+	c->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, c), "add c");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "c hidden");
+	d->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, d), "add d");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "d shown below a");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "all in");
+
+	/* b changes: c (same next hop as before) shows, b shows */
+	b->nh = 3;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, b), "change b");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "b changed");
+
+	/* b back: hidden again, c too */
+	b->nh = 1;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, b), "change b back");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "b and c hidden again");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "b back");
+
+	/* a changes: b shows, c stays hidden below b */
+	a->nh = 4;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, a), "change a");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "a changed");
+
+	/* d takes the next hop of c: hidden */
+	d->nh = 1;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, d), "change d");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "d hidden");
+
+	/* b goes: c shows below a, d stays hidden below c */
+	b->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, b), "del b");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "b deleted");
+
+	/* a goes: c is on its own */
+	a->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, a), "del a");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "a deleted");
+
+	/* a comes back with the next hop of c: c hides */
+	a->nh = 1;
+	a->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 1), "c and d hidden below a");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "a back");
+
+	c->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, c), "del c");
+	d->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, d), "del d");
+	a->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, a), "del a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * A route above 300 routes to hide: each next hop change shows a third of
+ * them and hides another.
+ */
+static int
+test_hide_many(void)
+{
+	static struct route set[1 + 300];
+	const unsigned int n = RTE_DIM(set) - 1;
+	struct route *cover = &set[0];
+	struct tfib f, shadow;
+	unsigned int i, step;
+	char hex[9];
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, false, 16, 0, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(tfib_create_all(&shadow, "pctrie_many_shadow", false, 16, 0,
+					    DEF_NH), "FIB create failed");
+
+	/* host routes in two root slots: a group for each, a skip per host */
+	for (i = 1; i <= n; i++) {
+		snprintf(hex, sizeof(hex), "0a%02x%02x01", 1 + i / BYTE_VALUES, i % BYTE_VALUES);
+		set[i] = route(hex, 32, 1 + i % 3);
+		set[i].in = true;
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, &set[i]), "add");
+		TEST_ASSERT_SUCCESS(tfib_add_route(&shadow, &set[i]), "add");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 2, n), "hosts alone");
+
+	*cover = route("0a", 8, 0);
+	cover->in = true;
+	for (step = 0; step < 4; step++) {
+		/* added with next hop 1, then changed to 2, 3 and 1 again */
+		cover->nh = 1 + step % 3;
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f, cover), "step %u", step);
+		TEST_ASSERT_SUCCESS(tfib_add_route(&shadow, cover), "step %u", step);
+		TEST_ASSERT_SUCCESS(tfib_expect(&f, 2, n - n / 3),
+				    "step %u: a third of the hosts hidden", step);
+		TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "step %u", step);
+		TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow), "step %u", step);
+	}
+
+	cover->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f, cover), "del");
+	TEST_ASSERT_SUCCESS(tfib_del_route(&shadow, cover), "del");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f, 2, n), "all the hosts shown again");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f, set, RTE_DIM(set)), "cover deleted");
+	TEST_ASSERT_SUCCESS(tfib_match_shadow(&f, &shadow), "cover deleted");
+
+	tfib_free(&f);
+	tfib_free(&shadow);
+
 	return TEST_SUCCESS;
 }
 
@@ -2555,6 +2806,328 @@ test_short_routes(void)
 	TEST_ASSERT_SUCCESS(tfib_del_route(&f, &r8), "delete failed");
 	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "empty");
 	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/* A default route hides the routes of its next hop like any other route. */
+static int
+test_hide_default(void)
+{
+	struct route set6[] = {
+		route("", 0, 1),                                        /* a */
+		route("20010db8", 32, 1),                               /* b */
+		route("20010db80001", 48, 2),                           /* c, below b */
+		route("20010db8000000000000000000000001", 128, 1),      /* d, below b */
+	};
+	struct route set4[] = {
+		route("", 0, 1),
+		route("0a00", 16, 1),
+		route("0a000100", 24, 1),
+	};
+	struct route *a = &set6[0], *b = &set6[1], *c = &set6[2], *d = &set6[3];
+	struct tfib f6, f4;
+	unsigned int i;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f6, "pctrie_def6", true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	a->in = b->in = d->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, b), "add b");
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, d), "add d");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 0), "b and d hidden");
+	c->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, c), "add c");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "c written");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f6, set6, RTE_DIM(set6)), "all in");
+
+	/* the default next hop changes: b shows, d stays hidden below b */
+	a->nh = 2;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, a), "change a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "b shown");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f6, set6, RTE_DIM(set6)), "a changed");
+
+	/* and back: b hides again */
+	a->nh = 1;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, a), "change a back");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "b hidden again");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f6, set6, RTE_DIM(set6)), "a back");
+
+	/* the default route goes: b shows, below nothing */
+	a->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f6, a), "del a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "b shown");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f6, set6, RTE_DIM(set6)), "a deleted");
+
+	/* it comes back: b hides */
+	a->in = true;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f6, a), "add a");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "b hidden");
+
+	/* b goes: d is below the default route, still hidden, c still written */
+	b->in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f6, b), "del b");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 1), "d hidden below a");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f6, set6, RTE_DIM(set6)), "b deleted");
+	for (i = 0; i < RTE_DIM(set6); i++) {
+		if (!set6[i].in)
+			continue;
+
+		set6[i].in = false;
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f6, &set6[i]), "del");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f6, 0, 0), "empty");
+	tfib_free(&f6);
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f4, "pctrie_def4", false, 8, 0, DEF_NH),
+			    "FIB create failed");
+	for (i = 0; i < RTE_DIM(set4); i++) {
+		set4[i].in = true;
+		TEST_ASSERT_SUCCESS(tfib_add_route(&f4, &set4[i]), "add");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f4, 0, 0), "IPv4 /16 and /24 hidden");
+
+	/* the /16 shows, the /24 stays hidden below it */
+	set4[0].nh = 2;
+	TEST_ASSERT_SUCCESS(tfib_add_route(&f4, &set4[0]), "change 0/0");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f4, 0, 1), "IPv4 /16 shown");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f4, set4, RTE_DIM(set4)), "IPv4 changed");
+	set4[0].in = false;
+	TEST_ASSERT_SUCCESS(tfib_del_route(&f4, &set4[0]), "del 0/0");
+	TEST_ASSERT_SUCCESS(tfib_expect(&f4, 0, 1), "IPv4 /16 still shown");
+	TEST_ASSERT_SUCCESS(lookups_ok(&f4, set4, RTE_DIM(set4)), "IPv4 deleted");
+	for (i = 1; i < RTE_DIM(set4); i++) {
+		set4[i].in = false;
+		TEST_ASSERT_SUCCESS(tfib_del_route(&f4, &set4[i]), "del");
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_expect(&f4, 0, 0), "IPv4 empty");
+	tfib_free(&f4);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * A FIB with other routes, then full of the nodes owned for hidden routes:
+ * showing them all, by a next hop change or a delete of their covering route,
+ * still succeeds, and the other routes keep their next hop.
+ */
+static int
+hidden_routes(struct tfib *f, unsigned int n, bool add, unsigned int *added)
+{
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+	int ret;
+
+	key_from_hex(key, "20010db8000000000000000000000001");
+	for (i = 0; i < n; i++) {
+		key[4] = i >> 8;
+		key[5] = i;
+		if (add) {
+			ret = tfib_add(f, key, 128, 1);
+			if (ret == -ENOSPC && added != NULL)
+				break;
+
+			TEST_ASSERT_SUCCESS(ret, "add %u failed", i);
+		} else {
+			TEST_ASSERT_SUCCESS(tfib_del(f, key, 128), "delete %u failed", i);
+		}
+	}
+
+	if (added != NULL)
+		*added = i;
+
+	return TEST_SUCCESS;
+}
+
+static int
+hidden_probe(struct tfib *f, unsigned int n, uint64_t expect)
+{
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+
+	key_from_hex(key, "20010db8000000000000000000000001");
+	for (i = 0; i < n; i++) {
+		key[4] = i >> 8;
+		key[5] = i;
+		TEST_ASSERT_EQUAL(tfib_lookup(f, key), expect, "route %u", i);
+	}
+
+	return TEST_SUCCESS;
+}
+
+#define HIDE_OTHERS     128
+
+/* The key of the i-th other route, 3001:i::1/128, of next hop 5. */
+static void
+other_key(uint8_t *key, unsigned int i)
+{
+	key_from_hex(key, "30010000000000000000000000000001");
+	key[2] = i >> 8;
+	key[3] = i;
+}
+
+static int
+others_probe(struct tfib *f)
+{
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+
+	for (i = 0; i < HIDE_OTHERS; i++) {
+		other_key(key, i);
+		TEST_ASSERT_EQUAL(tfib_lookup(f, key), 5, "other route %u", i);
+	}
+
+	return TEST_SUCCESS;
+}
+
+/* The table holds the nodes it had before the hidden routes. */
+static int
+hide_expect(struct tfib *f, const struct pctrie_audit *before)
+{
+	struct pctrie_audit audit;
+
+	TEST_ASSERT_SUCCESS(tfib_audit(f, &audit), "audit failed");
+	TEST_ASSERT(audit.nb_groups == before->nb_groups && audit.nb_skips == before->nb_skips,
+		    "%" PRIu64 " groups and %" PRIu64 " skips instead of %" PRIu64 " and %"
+		    PRIu64, audit.nb_groups, audit.nb_skips, before->nb_groups, before->nb_skips);
+
+	return TEST_SUCCESS;
+}
+
+static int
+hide_full_pool(const struct route *cover)
+{
+	struct pctrie_audit before;
+	uint8_t key[KEY_MAX];
+	unsigned int n, i;
+	struct tfib a;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&a, "pctrie_hfull", true, 16,
+					4 * CHUNK_MAX / PCTRIE_BYTES_PER_KB, DEF_NH),
+			    "FIB create failed");
+
+	/* the other routes, then hidden /128 below cover until the FIB refuses */
+	TEST_ASSERT_SUCCESS(tfib_add_route(&a, cover), "add");
+	for (i = 0; i < HIDE_OTHERS; i++) {
+		other_key(key, i);
+		TEST_ASSERT_SUCCESS(tfib_add(&a, key, 128, 5), "add of other route %u", i);
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_audit(&a, &before), "audit failed");
+	TEST_ASSERT_SUCCESS(hidden_routes(&a, 100000, true, &n), "fill");
+	TEST_ASSERT(n > 100 && n < 100000, "%u hidden routes", n);
+	TEST_ASSERT_SUCCESS(hide_expect(&a, &before), "hidden routes written");
+
+	/* cover changes next hop: all its routes show */
+	TEST_ASSERT_SUCCESS(tfib_add(&a, cover->key, cover->len, 2), "change refused");
+	TEST_ASSERT_SUCCESS(hidden_probe(&a, n, 1), "shown");
+	TEST_ASSERT_SUCCESS(others_probe(&a), "shown");
+	TEST_ASSERT_SUCCESS(tfib_audit(&a, NULL), "audit failed");
+
+	/* back: hidden again */
+	TEST_ASSERT_SUCCESS(tfib_add(&a, cover->key, cover->len, 1), "change refused");
+	TEST_ASSERT_SUCCESS(hide_expect(&a, &before), "hidden again");
+	TEST_ASSERT_SUCCESS(hidden_probe(&a, n, 1), "hidden");
+	TEST_ASSERT_SUCCESS(others_probe(&a), "hidden");
+
+	/* cover goes: all its routes show */
+	TEST_ASSERT_SUCCESS(tfib_del(&a, cover->key, cover->len), "delete refused");
+	TEST_ASSERT_SUCCESS(hidden_probe(&a, n, 1), "shown");
+	TEST_ASSERT_SUCCESS(others_probe(&a), "cover gone");
+	TEST_ASSERT_SUCCESS(tfib_audit(&a, NULL), "audit failed");
+
+	TEST_ASSERT_SUCCESS(hidden_routes(&a, n, false, NULL), "delete");
+	tfib_free(&a);
+
+	return TEST_SUCCESS;
+}
+
+static int
+test_hide_full_pool(void)
+{
+	const struct route cover32 = route("20010db8", 32, 1);
+	const struct route cover0 = route("", 0, 1);
+
+	TEST_ASSERT_SUCCESS(hide_full_pool(&cover32), "below a /32");
+	TEST_ASSERT_SUCCESS(hide_full_pool(&cover0), "below the default route");
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * A reader looks up routes whose covering routes change their next hops, go
+ * and come back: they are shown and hidden under its feet, and the reader
+ * must always find their next hops. It looks them up in one bulk, whose walks
+ * end at different depths.
+ */
+static int
+test_hide_reader(void)
+{
+	const struct route stable[] = {
+		/* shown or hidden as the covers change */
+		route("20010db8111122223333", 80, 1),
+		route("20010db81111aaaa", 64, 1),
+
+		/* always shown, deep below the /80 */
+		route("20010db8111122223333000000000001", 128, 4),
+
+		/* in the root */
+		route("3fff", 16, 3),
+	};
+	struct route covers[] = {
+		route("20010db81111", 48, 1),
+		route("20010db811112222", 64, 1),
+		route("20010db8", 32, 1),
+	};
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	unsigned int worker = rte_get_next_lcore(-1, 1, 0);
+	unsigned int i;
+	int ret = 0;
+
+	if (worker == RTE_MAX_LCORE) {
+		printf("Not enough lcores for the reader, skipping\n");
+		return TEST_SKIPPED;
+	}
+
+	reader_qs = qs_create();
+	TEST_ASSERT_NOT_NULL(reader_qs, "no memory");
+	rcu.v = reader_qs;
+	TEST_ASSERT_SUCCESS(tfib_create(&reader_fib, __func__, true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(reader_fib.fib, &rcu),
+			    "RCU add failed");
+	for (i = 0; i < RTE_DIM(stable); i++)
+		TEST_ASSERT_SUCCESS(tfib_add_route(&reader_fib, &stable[i]),
+				    "add failed");
+
+	reader_set_probes(stable, RTE_DIM(stable));
+	TEST_ASSERT_SUCCESS(reader_start(worker), "reader not started");
+
+	rte_srand(RAND_SEED);
+	for (i = 0; i < READER_UPDATES && ret == 0; i++) {
+		struct route *r = &covers[rte_rand() % RTE_DIM(covers)];
+
+		if (!r->in) {
+			r->nh = 1 + rte_rand() % 2;
+			ret = tfib_add_route(&reader_fib, r);
+			r->in = true;
+		} else if (rte_rand() % 2 == 0) {
+			r->nh = 3 - r->nh;
+			ret = tfib_add_route(&reader_fib, r);
+		} else {
+			ret = tfib_del_route(&reader_fib, r);
+			r->in = false;
+		}
+	}
+
+	TEST_ASSERT_SUCCESS(reader_finish(worker), "the reader failed");
+	TEST_ASSERT_SUCCESS(ret, "update failed: %d", ret);
+	TEST_ASSERT_SUCCESS(tfib_audit(&reader_fib, NULL), "audit failed");
+	tfib_free(&reader_fib);
+	rte_free(reader_qs);
 
 	return TEST_SUCCESS;
 }
@@ -2585,7 +3158,12 @@ static struct unit_test_suite fib_pctrie_tests = {
 		TEST_CASE(test_rcu_reader_ip4),
 		TEST_CASE(test_defaults),
 		TEST_CASE(test_pool_grow),
+		TEST_CASE(test_hide),
+		TEST_CASE(test_hide_default),
 		TEST_CASE(test_short_routes),
+		TEST_CASE(test_hide_many),
+		TEST_CASE(test_hide_full_pool),
+		TEST_CASE(test_hide_reader),
 		TEST_CASE(test_cross_check),
 		TEST_CASE(test_random_quick),
 		TEST_CASES_END()

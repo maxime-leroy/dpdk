@@ -335,11 +335,18 @@ audit_counts(struct audit_ctx *ctx, const int64_t nb_all[PCTRIE_NB_KINDS],
 	      "%" PRIu64 " wide skips for %" PRIu64 " routes that can end inside a skip",
 	      res->nb_wide_skips, p->nb_inner_ends);
 
-	/* the table holds all the routes */
-	CHECK(ctx, res->nb_groups == nb_all_groups && res->nb_skips == nb_all_skips,
-	      "%" PRIu64 " groups and %" PRIu64 " skips in the table, %"
-	      PRIu64 " and %" PRIu64 " counted",
-	      res->nb_groups, res->nb_skips, nb_all_groups, nb_all_skips);
+	/* the routes shown are a subset of all of them, or all of them */
+	if (ctx->t->hide)
+		CHECK(ctx, res->nb_groups <= nb_all_groups &&
+		      res->nb_skips <= nb_all_groups + nb_all_skips,
+		      "%" PRIu64 " groups and %" PRIu64 " skips in the table, more "
+		      "than with all the routes (%" PRIu64 " and %" PRIu64 ")",
+		      res->nb_groups, res->nb_skips, nb_all_groups, nb_all_skips);
+	else
+		CHECK(ctx, res->nb_groups == nb_all_groups && res->nb_skips == nb_all_skips,
+		      "%" PRIu64 " groups and %" PRIu64 " skips in the table, %"
+		      PRIu64 " and %" PRIu64 " counted",
+		      res->nb_groups, res->nb_skips, nb_all_groups, nb_all_skips);
 
 	/* of each kind: the nodes found are those in use, and enough are owned */
 	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++) {
