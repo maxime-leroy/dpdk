@@ -11,7 +11,8 @@
  * Configuration of the path-compressed trie FIB types
  * (RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE).
  *
- * No lookup may run on such a FIB while it is updated.
+ * No lookup may run on such a FIB while it is updated: a node removed by an
+ * update is free again at once, and may be reused.
  */
 
 #include <stdint.h>

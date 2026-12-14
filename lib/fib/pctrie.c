@@ -57,6 +57,7 @@ pctrie_create(const char *name, int socket_id,
 	t->root_bits = root_bits;
 	t->root_shift = PCTRIE_ROOT_WORD_BITS - root_bits;
 	t->root_bytes = root_bits / PCTRIE_LEVEL_BITS;
+	t->def_nh = def_nh;
 	for (i = 0; i < UINT32_C(1) << root_bits; i++)
 		pctrie_slot_init(&t->root[i], PCTRIE_LEAF(def_nh, PCTRIE_NO_ROUTE));
 
