@@ -136,16 +136,29 @@ is configured as the dataplane algorithm on FIB creation.
 
 The address is read as a string of bytes in network order.
 The first ``root_bits`` bits index a root array,
-then the lookup goes through groups:
-arrays of 256 entries indexed by the next byte of the address.
+then the lookup goes through nodes of two kinds:
+
+group
+   An array of 256 entries indexed by the next byte of the address.
+
+skip
+   The address bytes that all the routes below have in common.
+   A lookup compares them in one step; when they differ,
+   it returns the next hop of the longest route ending before the first byte
+   that differs.
+   A route that ends between two of these bytes does not cut the skip:
+   the skip becomes a wide skip, of 192 bytes instead of 64,
+   which keeps that next hop for each of its bytes.
 
 Every entry is 64 bits long and holds either a next hop
 (the 54-bit next hop ID and the length of the route it belongs to),
-or a pointer to a group.
+or a pointer to a group or a skip.
 A next hop is written to every entry its route covers,
 so a lookup never goes back up.
 The shape of the structure only depends on the routes:
 it does not depend on the order of the updates.
+A host route below a covering route costs one skip
+instead of a chain of 256-entry groups.
 
 The configuration is given by ``pctrie`` in ``rte_fib_conf``
 or ``rte_fib6_conf``, a ``struct rte_fib_pctrie_conf``
@@ -164,11 +177,20 @@ whose zeroes give the defaults:
    or 0 for the default, 24 bits.
    The root array takes 8 bytes per entry.
 
-The FIB takes memory by chunks of 16 groups, about 33 KB,
-when nodes are needed, up to its limit if any, and keeps it.
-The FIB owns the nodes of all its routes.
+The FIB takes memory by chunks of 16 groups, 256 skips or 16 wide skips,
+about 33 KB, 16 KB and 3 KB, when nodes are needed,
+up to its limit if any, and keeps it.
+The limit counts the chunks of every kind, full or not:
+an add can fail with ``-ENOSPC`` while another kind has free nodes.
+The FIB owns the nodes of all its routes,
+a skip for each of their groups,
+and a wide skip for each route that can end inside a skip,
+so that a delete never fails, though it may take nodes:
+a group left with one branch becomes a skip,
+and two skips merged around the end of a route make a wide skip.
 An add leaves the FIB unchanged when the FIB cannot own
-the nodes of the new route.
+the nodes of the new route and keep free, on top of them,
+the nodes of the largest add, 2 groups, 3 skips and 2 wide skips.
 It fails with ``-ENOSPC`` when the FIB is at its limit,
 and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
 Deletes and next hop changes never fail for lack of memory.
