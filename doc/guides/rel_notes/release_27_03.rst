@@ -62,6 +62,15 @@ New Features
   It has no size limit, so adding an object never fails,
   and the objects removed by one update share a single grace period.
 
+* **Added path-compressed trie to the FIB library.**
+
+  Added the ``RTE_FIB_PCTRIE`` and ``RTE_FIB6_PCTRIE`` dataplane types,
+  one implementation for IPv4 and IPv6.
+  By default a FIB takes a root array of 128 MB,
+  as the first level of DIR24_8 and TRIE with 8-byte next hops;
+  ``root_bits`` brings it down to 512 KB or 2 KB.
+  The memory of the nodes is taken when they are needed.
+
 
 Removed Items
 -------------
