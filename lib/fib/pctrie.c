@@ -19,6 +19,8 @@ struct pctrie_tbl *
 pctrie_create(const char *name, int socket_id,
 	      const struct rte_fib_pctrie_conf *conf, uint64_t def_nh)
 {
+	/* in bytes, as much as a size_t holds */
+	uint64_t max_size = RTE_MIN((uint64_t)conf->max_size * PCTRIE_BYTES_PER_KB, SIZE_MAX);
 	uint8_t root_bits = PCTRIE_DEFAULT_ROOT_BITS;
 	struct pctrie_tbl *t;
 	uint32_t i;
@@ -46,7 +48,7 @@ pctrie_create(const char *name, int socket_id,
 	/* the loop below writes every entry of the root */
 	memset(t, 0, sizeof(*t));
 
-	if (pctrie_pool_init(&t->pool, socket_id) != 0) {
+	if (pctrie_pool_init(&t->pool, socket_id, max_size) != 0) {
 		rte_free(t);
 		rte_errno = EINVAL;
 		return NULL;

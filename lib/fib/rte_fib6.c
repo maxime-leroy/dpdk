@@ -119,6 +119,7 @@ init_dataplane(struct rte_fib6 *fib, __rte_unused int socket_id,
 			return -rte_errno;
 
 		fib->lookup = pctrie_lookup_bulk6;
+		fib->modify = pctrie6_modify;
 		return 0;
 	default:
 		return -EINVAL;

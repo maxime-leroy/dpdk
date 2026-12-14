@@ -12,7 +12,7 @@
  * (RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE).
  *
  * A next hop takes 54 bits: the creation of such a FIB with a larger default
- * next hop fails with EINVAL.
+ * next hop and the add of a route with a larger next hop fail with EINVAL.
  *
  * No lookup may run on such a FIB while it is updated.
  */

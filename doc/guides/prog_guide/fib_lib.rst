@@ -164,6 +164,15 @@ whose zeroes give the defaults:
    or 0 for the default, 24 bits.
    The root array takes 8 bytes per entry.
 
+The FIB takes memory by chunks of 16 groups, about 33 KB,
+when nodes are needed, up to its limit if any, and keeps it.
+The FIB owns the nodes of all its routes.
+An add leaves the FIB unchanged when the FIB cannot own
+the nodes of the new route.
+It fails with ``-ENOSPC`` when the FIB is at its limit,
+and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
+A next hop change never fails for lack of memory.
+
 No lookup may run on the FIB while it is updated.
 
 

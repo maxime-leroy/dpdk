@@ -122,6 +122,7 @@ init_dataplane(struct rte_fib *fib, __rte_unused int socket_id,
 
 		fib->lookup = (fib->flags & RTE_FIB_F_LOOKUP_NETWORK_ORDER) != 0 ?
 			      pctrie_lookup_bulk4_be : pctrie_lookup_bulk4;
+		fib->modify = pctrie4_modify;
 		return 0;
 	default:
 		return -EINVAL;
