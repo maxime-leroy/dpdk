@@ -3,9 +3,11 @@
  */
 
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include <rte_common.h>
+#include <rte_debug.h>
 
 #include "pctrie.h"
 
@@ -190,5 +192,96 @@ pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t 
 
 		slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
 		depth += PCTRIE_LEVEL_BITS;
+	}
+}
+
+/*
+ * Deleting a route.
+ */
+
+/*
+ * After a delete below it, remove the group of a slot at the given depth when
+ * no route goes through it any more. Return false when the slot keeps its
+ * group: the groups above it keep theirs too.
+ */
+static bool
+slot_compact(struct pctrie_tbl *t, pctrie_slot_t *slot, unsigned int depth)
+{
+	uint64_t e = pctrie_load(slot);
+	struct pctrie_group *g;
+	unsigned int i;
+
+	if (PCTRIE_TAG(e) != PCTRIE_T_GROUP)
+		return true;
+
+	g = PCTRIE_PTR(e);
+	for (i = 0; i < RTE_DIM(g->slots); i++)
+		if (pctrie_slot_is_branch(pctrie_load(&g->slots[i]), depth))
+			return false;
+
+	/* every slot holds the same inherited leaf */
+	pctrie_slot_publish(slot, pctrie_load(&g->slots[0]));
+	pctrie_pool_retire(&t->pool, g);
+	return true;
+}
+
+/* A slot on the path of a delete, and its depth. */
+struct path_slot {
+	pctrie_slot_t *slot;
+	unsigned int depth;
+};
+
+/*
+ * Delete the route key/len. parent is the leaf of the longest remaining route
+ * that covers it, or the leaf of the default next hop. The table holds the
+ * route.
+ */
+void
+pctrie_del(struct pctrie_tbl *t, const uint8_t *key, unsigned int len,
+	   uint64_t parent)
+{
+	struct path_slot path[PCTRIE_KEY_MAX + 1];
+	unsigned int nb_slots = 0, depth;
+	pctrie_slot_t *slot;
+
+	if (len <= t->root_bits) {
+		leaf_write_root(t, key, len, parent);
+		return;
+	}
+
+	slot = &t->root[pctrie_root_index(key, t->root_shift)];
+	depth = t->root_bits;
+	for (;;) {
+		uint64_t e = pctrie_load(slot);
+		struct pctrie_group *g;
+
+		path[nb_slots].slot = slot;
+		path[nb_slots].depth = depth;
+		nb_slots++;
+		if (len == depth) {
+			leaf_write(slot, depth, len, parent);
+			break;
+		}
+
+		if (PCTRIE_TAG(e) != PCTRIE_T_GROUP) {
+			RTE_ASSERT(0);
+			return;
+		}
+
+		g = PCTRIE_PTR(e);
+		if (len < depth + PCTRIE_LEVEL_BITS) {
+			leaf_write_group(g, key, len, depth, parent);
+			break;
+		}
+
+		slot = &g->slots[key[depth / PCTRIE_LEVEL_BITS]];
+		depth += PCTRIE_LEVEL_BITS;
+	}
+
+	/* from the deepest slot up, while a group disappears */
+	while (nb_slots > 0) {
+		nb_slots--;
+		if (!slot_compact(t, path[nb_slots].slot, path[nb_slots].depth))
+			break;
 	}
 }

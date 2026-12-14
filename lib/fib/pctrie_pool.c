@@ -12,19 +12,31 @@
 
 #include "pctrie.h"
 
+static void
+pool_put(struct pctrie_pool *p, void *node)
+{
+	struct pctrie_node *hdr = node;
+
+	fib_chunks_put(&p->allocs[hdr->kind], &hdr->free, hdr->chunk);
+}
+
 /* A free node of that kind. */
 void *
 pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
 {
 	struct fib_chunk_obj *obj;
+	struct pctrie_node *node;
 	uint32_t chunk;
 
 	obj = fib_chunks_get(&p->allocs[kind], &chunk);
 
 	/* the pool owns pool_min_node_count() nodes of each kind */
 	RTE_VERIFY(obj != NULL);
+	node = container_of(obj, struct pctrie_node, free);
+	node->chunk = chunk;
+	node->kind = kind;
 
-	return container_of(obj, struct pctrie_node, free);
+	return node;
 }
 
 /* The bytes of the chunks the pool holds. */
@@ -55,10 +67,17 @@ pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
 	return fib_chunks_alloc_chunk(&p->allocs[kind]);
 }
 
+/* A node out of the table is free again: no lookup runs during an update. */
+void
+pctrie_pool_retire(struct pctrie_pool *p, void *node)
+{
+	pool_put(p, node);
+}
+
 /*
  * The nodes of that kind the pool owns, free or in the table, so that no
  * update ever lacks one: those of the table of all the routes. An add only
- * adds groups, and a next hop change takes none.
+ * adds groups, and a delete or a next hop change takes none.
  */
 static uint64_t
 pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)

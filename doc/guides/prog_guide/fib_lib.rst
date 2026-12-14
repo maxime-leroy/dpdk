@@ -171,9 +171,10 @@ An add leaves the FIB unchanged when the FIB cannot own
 the nodes of the new route.
 It fails with ``-ENOSPC`` when the FIB is at its limit,
 and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
-A next hop change never fails for lack of memory.
+Deletes and next hop changes never fail for lack of memory.
 
-No lookup may run on the FIB while it is updated.
+A node removed by an update is free again before the update returns,
+and may be reused: no lookup may run on the FIB while it is updated.
 
 
 Use cases

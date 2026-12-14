@@ -7,6 +7,7 @@
 
 #include <limits.h>
 #include <stdalign.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -98,9 +99,11 @@
 
 typedef RTE_ATOMIC(uint64_t) pctrie_slot_t;
 
-/* Start of every kind of node. */
+/* Start of every kind of node, through which the writer reaches a node of any kind. */
 struct pctrie_node {
 	struct fib_chunk_obj free;      /* used by the chunk allocator */
+	uint32_t chunk;                 /* index of its chunk in the pool */
+	uint8_t kind;                   /* PCTRIE_K_GROUP */
 };
 
 struct pctrie_group {
@@ -130,6 +133,7 @@ struct pctrie_tbl {
 	uint8_t root_bits;
 	uint8_t root_shift;     /* PCTRIE_ROOT_WORD_BITS - root_bits */
 	uint8_t root_bytes;     /* root_bits / PCTRIE_LEVEL_BITS */
+	uint64_t def_nh;
 	struct pctrie_pool pool;
 	/* indexed by the first root_bits of the key */
 	alignas(RTE_CACHE_LINE_SIZE) pctrie_slot_t root[];
@@ -234,6 +238,13 @@ pctrie_walk(uint64_t e, const uint8_t *key, unsigned int byte_idx)
 				 ((uint64_t)(nh) << PCTRIE_NH_SHIFT))
 #define PCTRIE_LEAF_LEN(e)      ((int)((e) >> PCTRIE_LEN_SHIFT) - 1)
 
+/* A slot of a group at the given depth that a longer route goes through. */
+static inline bool
+pctrie_slot_is_branch(uint64_t e, unsigned int depth)
+{
+	return PCTRIE_TAG(e) != PCTRIE_T_LEAF || PCTRIE_LEAF_LEN(e) > (int)depth;
+}
+
 struct rte_fib_pctrie_conf;
 
 struct pctrie_tbl *
@@ -252,11 +263,17 @@ pctrie_pool_free(struct pctrie_pool *p);
 void *
 pctrie_pool_get(struct pctrie_pool *p, unsigned int kind);
 
+void
+pctrie_pool_retire(struct pctrie_pool *p, void *node);
+
 int
 pctrie_pool_reserve(struct pctrie_pool *p);
 
 void
 pctrie_add(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t nh);
+
+void
+pctrie_del(struct pctrie_tbl *t, const uint8_t *key, unsigned int len, uint64_t parent);
 
 void
 pctrie_lookup_bulk4(void *dp, const uint32_t *ips, uint64_t *next_hops,
