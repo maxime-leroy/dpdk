@@ -2225,7 +2225,7 @@ test_network_order(void)
 	return TEST_SUCCESS;
 }
 
-/* A bulk lookup of any size writes all its next hops and no more. */
+/* A bulk lookup of any size, shorter and longer than the prefetch distance. */
 static int
 test_bulk(void)
 {
