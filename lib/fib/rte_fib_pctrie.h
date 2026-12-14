@@ -16,8 +16,9 @@
  *
  * Lookups may run while such a FIB is updated only if an RCU QSBR variable
  * is attached to it with rte_fib_rcu_qsbr_add() or rte_fib6_rcu_qsbr_add():
- * without one, a node removed by an update is free again at once, and may
- * be reused.
+ * without one, a node removed by an update is free again at once, and its
+ * memory may be given back to the EAL heap, so that no lookup may run during
+ * an update.
  * An update may wait for the readers, whatever the RCU mode: the thread that
  * updates a FIB must not be an online reader of its RCU QSBR variable.
  * The dq_size, reclaim_thd and reclaim_max fields of the RCU configuration

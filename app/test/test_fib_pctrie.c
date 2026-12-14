@@ -2414,7 +2414,8 @@ test_defaults(void)
 
 /*
  * A FIB takes memory chunk by chunk when nodes are needed, and without a
- * limit an add never runs out of nodes.
+ * limit an add never runs out of nodes. Once the routes are deleted, it only
+ * keeps one chunk of each kind of node.
  */
 static int
 test_pool_grow(void)
@@ -2452,7 +2453,293 @@ test_pool_grow(void)
 	}
 
 	TEST_ASSERT_SUCCESS(tfib_expect(&f, 0, 0), "after the deletes");
+	TEST_ASSERT(tfib_size(&f) <= 2 * CHUNK_MAX, "%" PRIu64 " bytes kept",
+		    tfib_size(&f));
 	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/* Add or delete lone /128 routes, one skip each, in distinct root slots. */
+static int
+lone_routes(struct tfib *f, unsigned int first, unsigned int n, bool add)
+{
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+
+	key_from_hex(key, "20010db8000000000000000000000001");
+	for (i = first; i < first + n; i++) {
+		key_set_index(key, 0x20, i);
+		if (add)
+			TEST_ASSERT_SUCCESS(tfib_add(f, key, 128, 1), "add %u failed", i);
+		else
+			TEST_ASSERT_SUCCESS(tfib_del(f, key, 128), "delete %u failed", i);
+	}
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * The chunks whose nodes are all free are given back to the system, but one
+ * of each kind: a route added and deleted again and again does not take and
+ * give back a chunk each time.
+ */
+static int
+test_pool_shrink(void)
+{
+	uint64_t size, spare;
+	unsigned int i;
+	struct tfib f;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, GROW_ROUTES, true), "add");
+	size = tfib_size(&f);
+	TEST_ASSERT(size >= GROW_ROUTES * PCTRIE_SKIP_SIZE,
+		    "%" PRIu64 " bytes taken", size);
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, GROW_ROUTES, false), "delete");
+	spare = tfib_size(&f);
+	TEST_ASSERT(spare <= 2 * CHUNK_MAX, "%" PRIu64 " bytes kept", spare);
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+
+	for (i = 0; i < 10; i++) {
+		TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, true), "add");
+		TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, false), "delete");
+		TEST_ASSERT_EQUAL(tfib_size(&f), spare,
+				  "memory taken and given back by one route");
+	}
+
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/* The key of lone route i, or of the route that makes a group with it. */
+static void
+pair_key(uint8_t *key, unsigned int i, unsigned int which)
+{
+	key_from_hex(key, "20010db8000000000000000000000001");
+	key_set_index(key, 0x20, i);
+	key[2] ^= which * 0x80;
+}
+
+/*
+ * Routes added and deleted again and again do not make the FIB take and give
+ * back a chunk at each update, wherever the counts of nodes stand against the
+ * size of a chunk.
+ */
+static int
+test_pool_shrink_flap(void)
+{
+	unsigned int i, j, step, cyc, changes;
+	uint8_t key[KEY_MAX];
+	struct tfib f;
+	uint64_t size;
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	for (i = 0; i < 2 * 2000; i++) {
+		pair_key(key, i / 2, i % 2);
+		TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 1), "add failed");
+	}
+
+	/* each step adds a pair of routes: a group and two skips more */
+	for (step = 0; step < 400; step++) {
+		changes = 0;
+		size = tfib_size(&f);
+		for (cyc = 0; cyc < 10; cyc++) {
+			for (j = 0; j < 4; j++) {
+				pair_key(key, 3000, j % 2);
+				if (j < 2)
+					TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 2),
+							    "add failed");
+				else
+					TEST_ASSERT_SUCCESS(tfib_del(&f, key, 128),
+							    "delete failed");
+				changes += tfib_size(&f) != size;
+				size = tfib_size(&f);
+			}
+		}
+
+		TEST_ASSERT(changes <= 2,
+			    "step %u: %u chunks taken or given back in 40 updates",
+			    step, changes);
+		for (j = 0; j < 2; j++) {
+			pair_key(key, 4000 + step, j);
+			TEST_ASSERT_SUCCESS(tfib_add(&f, key, 128, 3), "add failed");
+		}
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+	tfib_free(&f);
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * The nodes waiting for a reader keep their chunk, given back once the reader
+ * has reported a quiescent state, at the next update.
+ */
+static int
+test_pool_shrink_rcu(void)
+{
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	struct pctrie_audit audit;
+	unsigned int worker;
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, 0, DEF_NH),
+			    "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, LONE_MAX, true), "add");
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, LONE_MAX, false), "delete");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, LONE_MAX, "%" PRIu64 " nodes waiting",
+			  audit.nb_waiting);
+	TEST_ASSERT(tfib_size(&f) >= LONE_MAX * PCTRIE_SKIP_SIZE,
+		    "chunks of waiting nodes given back");
+
+	/* left: the chunk of the new route, and one empty chunk of each kind */
+	hold_stop(worker);
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, 1, true), "add");
+	TEST_ASSERT(tfib_size(&f) <= 3 * CHUNK_MAX,
+		    "%" PRIu64 " bytes kept after the grace period", tfib_size(&f));
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, 0, "%" PRIu64 " nodes waiting after the grace period",
+			  audit.nb_waiting);
+
+	tfib_free(&f);
+	rte_free(rcu.v);
+
+	return TEST_SUCCESS;
+}
+
+/* Add or delete /20 routes, one group each, in distinct root slots. */
+static int
+group_routes(struct tfib *f, unsigned int first, unsigned int n, bool add)
+{
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+
+	key_from_hex(key, "60001000");
+	for (i = first; i < first + n; i++) {
+		key_set_index(key, 0x60, i);
+		if (add)
+			TEST_ASSERT_SUCCESS(tfib_add(f, key, 20, 1), "add %u failed", i);
+		else
+			TEST_ASSERT_SUCCESS(tfib_del(f, key, 20), "delete %u failed", i);
+	}
+
+	return TEST_SUCCESS;
+}
+
+/*
+ * Routes that leave a FIB of the smallest size one chunk away from its limit:
+ * with the 2 groups an add may take, 2 chunks of groups, and with the groups
+ * and the 3 skips an add may take, all the skips of a chunk but one.
+ */
+#define LIMIT_GROUPS    30
+#define LIMIT_SKIPS     222
+
+/*
+ * An add refused at the limit leaves nothing behind: the adds that follow
+ * succeed as on a FIB that was never refused one.
+ */
+static int
+test_pool_limit_refused_add(void)
+{
+	static const char * const names[] = { "pctrie_refused", "pctrie_twin" };
+	struct tfib f[RTE_DIM(names)];
+	uint8_t key[KEY_MAX];
+	unsigned int i;
+
+	for (i = 0; i < RTE_DIM(f); i++) {
+		TEST_ASSERT_SUCCESS(tfib_create(&f[i], names[i], true, 16,
+						RTE_FIB_PCTRIE_MIN_SIZE, DEF_NH),
+				    "FIB create failed");
+		TEST_ASSERT_SUCCESS(group_routes(&f[i], 0, LIMIT_GROUPS, true), "add");
+		TEST_ASSERT_SUCCESS(lone_routes(&f[i], 0, LIMIT_SKIPS, true), "add");
+	}
+
+	/* a group and a skip more: the chunk of groups fits, not the chunk of skips */
+	key_from_hex(key, "40000110");
+	TEST_ASSERT_EQUAL(tfib_add(&f[0], key, 28, 1), -ENOSPC, "add not refused");
+
+	/* the second route takes a chunk of skips */
+	for (i = 0; i < RTE_DIM(f); i++) {
+		TEST_ASSERT_SUCCESS(lone_routes(&f[i], LIMIT_SKIPS, 2, true),
+				    "add after a refused add");
+		TEST_ASSERT_SUCCESS(tfib_audit(&f[i], NULL), "audit failed");
+	}
+
+	TEST_ASSERT_EQUAL(tfib_size(&f[0]), tfib_size(&f[1]),
+			  "%" PRIu64 " bytes after a refused add, %" PRIu64 " without",
+			  tfib_size(&f[0]), tfib_size(&f[1]));
+	for (i = 0; i < RTE_DIM(f); i++)
+		tfib_free(&f[i]);
+
+	return TEST_SUCCESS;
+}
+
+/* Routes whose groups a reader makes wait in test_pool_limit_rcu(). */
+#define LIMIT_HELD      18
+
+/*
+ * At the limit, the chunks left empty by the nodes that waited for a reader
+ * are given back before an add is refused.
+ */
+static int
+test_pool_limit_rcu(void)
+{
+	struct rte_fib6_rcu_config rcu = { .mode = RTE_FIB6_QSBR_MODE_DQ };
+	/* 3 chunks of groups, and all the skips of a chunk */
+	const unsigned int nb_groups = LIMIT_GROUPS + 2;
+	const unsigned int nb_skips = LIMIT_SKIPS - 1;
+	struct pctrie_audit audit;
+	unsigned int worker;
+	struct tfib f;
+	int ret;
+
+	rcu.v = qs_create();
+	TEST_ASSERT_NOT_NULL(rcu.v, "no memory");
+	ret = hold_start(rcu.v, &worker);
+	if (ret != TEST_SUCCESS) {
+		rte_free(rcu.v);
+		return ret;
+	}
+
+	TEST_ASSERT_SUCCESS(tfib_create(&f, __func__, true, 16, RTE_FIB_PCTRIE_MIN_SIZE,
+					DEF_NH), "FIB create failed");
+	TEST_ASSERT_SUCCESS(rte_fib6_rcu_qsbr_add(f.fib, &rcu), "RCU add failed");
+	TEST_ASSERT_SUCCESS(group_routes(&f, 0, nb_groups, true), "add");
+	TEST_ASSERT_SUCCESS(lone_routes(&f, 0, nb_skips, true), "add");
+
+	/* the groups removed wait in their chunks, and leave room for as many skips */
+	TEST_ASSERT_SUCCESS(group_routes(&f, nb_groups - LIMIT_HELD, LIMIT_HELD, false),
+			    "delete");
+	TEST_ASSERT_SUCCESS(lone_routes(&f, nb_skips, LIMIT_HELD, true), "add");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, &audit), "audit failed");
+	TEST_ASSERT_EQUAL(audit.nb_waiting, LIMIT_HELD, "%" PRIu64 " nodes waiting",
+			  audit.nb_waiting);
+
+	/* one skip more takes a chunk, which fits once two chunks of groups are given back */
+	hold_stop(worker);
+	TEST_ASSERT_SUCCESS(lone_routes(&f, nb_skips + LIMIT_HELD, 1, true),
+			    "add refused with empty chunks");
+	TEST_ASSERT_SUCCESS(tfib_audit(&f, NULL), "audit failed");
+
+	tfib_free(&f);
+	rte_free(rcu.v);
 
 	return TEST_SUCCESS;
 }
@@ -3170,6 +3457,11 @@ static struct unit_test_suite fib_pctrie_tests = {
 		TEST_CASE(test_rcu_reader_ip4),
 		TEST_CASE(test_defaults),
 		TEST_CASE(test_pool_grow),
+		TEST_CASE(test_pool_shrink),
+		TEST_CASE(test_pool_shrink_flap),
+		TEST_CASE_ST(NULL, hold_teardown, test_pool_shrink_rcu),
+		TEST_CASE(test_pool_limit_refused_add),
+		TEST_CASE_ST(NULL, hold_teardown, test_pool_limit_rcu),
 		TEST_CASE(test_hide),
 		TEST_CASE(test_hide_default),
 		TEST_CASE(test_short_routes),
