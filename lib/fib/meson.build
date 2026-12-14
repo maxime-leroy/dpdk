@@ -5,11 +5,13 @@
 sources = files(
         'dir24_8.c',
         'fib_chunks.c',
+        'pctrie.c',
+        'pctrie_pool.c',
         'rte_fib.c',
         'rte_fib6.c',
         'trie.c',
 )
-headers = files('rte_fib.h', 'rte_fib6.h')
+headers = files('rte_fib.h', 'rte_fib6.h', 'rte_fib_pctrie.h')
 deps += ['rib']
 deps += ['rcu']
 deps += ['net']

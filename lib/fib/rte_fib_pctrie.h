@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright(c) 2026 Maxime Leroy, Free SAS
+ */
+
+#ifndef _RTE_FIB_PCTRIE_H_
+#define _RTE_FIB_PCTRIE_H_
+
+/**
+ * @file
+ *
+ * Configuration of the path-compressed trie FIB types
+ * (RTE_FIB_PCTRIE and RTE_FIB6_PCTRIE).
+ *
+ * No lookup may run on such a FIB while it is updated.
+ */
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Smallest limit of rte_fib_pctrie_conf::max_size, in kB. */
+#define RTE_FIB_PCTRIE_MIN_SIZE 128
+
+/**
+ * Configuration of a FIB of type RTE_FIB_PCTRIE or RTE_FIB6_PCTRIE: the
+ * pctrie member of rte_fib_conf or rte_fib6_conf. A configuration of zeroes
+ * gives the defaults: no limit of memory and the default root size.
+ */
+struct rte_fib_pctrie_conf {
+	/**
+	 * Limit, in kB, of the memory of the nodes of the FIB: at least
+	 * RTE_FIB_PCTRIE_MIN_SIZE, or 0 for none. The memory is taken by
+	 * chunks of nodes, when nodes are needed. The root array, the RIB
+	 * and the metadata of the FIB are not part of it.
+	 * Without a limit, the FIB takes what its routes need from the EAL
+	 * heap. A limit keeps memory of that heap for its other users.
+	 */
+	uint32_t max_size;
+	/** No flag is defined yet: must be 0. */
+	uint8_t flags;
+	/**
+	 * Number of address bits that index the root array: 8, 16 or 24, or 0
+	 * for the default, 24. The root array takes 8 << root_bits bytes; a
+	 * larger root saves node reads on lookup.
+	 */
+	uint8_t root_bits;
+	/** Reserved for future fields: must be 0. */
+	uint8_t reserved[2];
+};
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _RTE_FIB_PCTRIE_H_ */

@@ -127,6 +127,46 @@ An entry in a tbl8 contains the following fields:
 * 1 bit indicating if the lookup should proceed inside the tbl8.
 
 
+Path-compressed trie
+~~~~~~~~~~~~~~~~~~~~
+
+This algorithm is available for IPv4 and IPv6, with the same code for both.
+It will be used if the ``RTE_FIB_PCTRIE`` or ``RTE_FIB6_PCTRIE`` type
+is configured as the dataplane algorithm on FIB creation.
+
+The address is read as a string of bytes in network order.
+The first ``root_bits`` bits index a root array,
+then the lookup goes through groups:
+arrays of 256 entries indexed by the next byte of the address.
+
+Every entry is 64 bits long and holds either a next hop
+(the 54-bit next hop ID and the length of the route it belongs to),
+or a pointer to a group.
+A next hop is written to every entry its route covers,
+so a lookup never goes back up.
+The shape of the structure only depends on the routes:
+it does not depend on the order of the updates.
+
+The configuration is given by ``pctrie`` in ``rte_fib_conf``
+or ``rte_fib6_conf``, a ``struct rte_fib_pctrie_conf``
+whose zeroes give the defaults:
+
+``max_size``
+   The limit, in kB, of the memory of the nodes, or 0 for none.
+   Without a limit, the FIB takes what its routes need from the EAL heap.
+   A limit keeps memory of that heap for its other users.
+
+``flags``
+   No flag is defined yet: it must be 0.
+
+``root_bits``
+   The number of address bits indexing the root array: 8, 16 or 24,
+   or 0 for the default, 24 bits.
+   The root array takes 8 bytes per entry.
+
+No lookup may run on the FIB while it is updated.
+
+
 Use cases
 ---------
 
