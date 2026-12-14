@@ -8,6 +8,8 @@ sources = files(
         'pctrie.c',
         'pctrie_lookup.c',
         'pctrie_pool.c',
+        'pctrie_route.c',
+        'pctrie_update.c',
         'rte_fib.c',
         'rte_fib6.c',
         'trie.c',

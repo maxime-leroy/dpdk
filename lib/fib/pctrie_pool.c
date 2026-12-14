@@ -2,15 +2,112 @@
  * Copyright(c) 2026 Maxime Leroy, Free SAS
  */
 
+#include <errno.h>
+#include <stdint.h>
+
 #include <rte_common.h>
+#include <rte_debug.h>
 
 #include <rte_fib_pctrie.h>
 
 #include "pctrie.h"
 
-/* An empty pool, in the memory of that socket. */
+/* A free node of that kind. */
+void *
+pctrie_pool_get(struct pctrie_pool *p, unsigned int kind)
+{
+	struct fib_chunk_obj *obj;
+	uint32_t chunk;
+
+	obj = fib_chunks_get(&p->allocs[kind], &chunk);
+
+	/* the pool owns pool_min_node_count() nodes of each kind */
+	RTE_VERIFY(obj != NULL);
+
+	return container_of(obj, struct pctrie_node, free);
+}
+
+/* The bytes of the chunks the pool holds. */
+static size_t
+pool_size(const struct pctrie_pool *p)
+{
+	unsigned int kind;
+	size_t size = 0;
+
+	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
+		size += fib_chunks_count(&p->allocs[kind]) *
+			fib_chunks_chunk_size(&p->allocs[kind]);
+
+	return size;
+}
+
+/*
+ * Take a chunk from the EAL heap and cut it into free nodes of that kind.
+ * Returns -ENOSPC at the limit of the pool, -ENOMEM without memory.
+ */
+static int
+pool_alloc_chunk(struct pctrie_pool *p, unsigned int kind)
+{
+	if (p->max_size != 0 &&
+	    pool_size(p) + fib_chunks_chunk_size(&p->allocs[kind]) > p->max_size)
+		return -ENOSPC;
+
+	return fib_chunks_alloc_chunk(&p->allocs[kind]);
+}
+
+/*
+ * The nodes of that kind the pool owns, free or in the table, so that no
+ * update ever lacks one: those of the table of all the routes. An add only
+ * adds groups, and a next hop change takes none.
+ */
+static uint64_t
+pool_min_node_count(const struct pctrie_pool *p, unsigned int kind)
+{
+	return p->counts[kind].nb_all;
+}
+
+/* The first kind of node the pool owns too few of, or PCTRIE_NB_KINDS. */
+static unsigned int
+pool_missing_kind(const struct pctrie_pool *p)
+{
+	unsigned int kind;
+
+	for (kind = 0; kind < PCTRIE_NB_KINDS; kind++)
+		if (fib_chunks_obj_count(&p->allocs[kind]) < pool_min_node_count(p, kind))
+			return kind;
+
+	return PCTRIE_NB_KINDS;
+}
+
+/*
+ * Take chunks until the pool owns pool_min_node_count() nodes of each kind,
+ * before an update changes the table: the writes of the update then never
+ * fail.
+ * Returns -ENOSPC when the pool is at its limit, -ENOMEM without memory.
+ */
 int
-pctrie_pool_init(struct pctrie_pool *p, int socket_id)
+pctrie_pool_reserve(struct pctrie_pool *p)
+{
+	unsigned int kind = pool_missing_kind(p);
+	int ret;
+
+	while (kind != PCTRIE_NB_KINDS) {
+		ret = pool_alloc_chunk(p, kind);
+		if (ret != 0)
+			return ret;
+
+		kind = pool_missing_kind(p);
+	}
+
+	return 0;
+}
+
+/*
+ * An empty pool of at most max_size bytes of chunks, 0 for no limit, in the
+ * memory of that socket.
+ */
+int
+pctrie_pool_init(struct pctrie_pool *p, int socket_id, size_t max_size)
 {
 	const struct fib_chunks_conf chunks_conf[PCTRIE_NB_KINDS] = {
 		[PCTRIE_K_GROUP] = {
@@ -33,6 +130,8 @@ pctrie_pool_init(struct pctrie_pool *p, int socket_id)
 		if (ret != 0)
 			return ret;
 	}
+
+	p->max_size = max_size;
 
 	return 0;
 }
