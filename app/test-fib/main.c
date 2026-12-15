@@ -823,7 +823,7 @@ run_v4(void)
 	struct rte_fib *fib;
 	struct rte_fib_conf conf = {0};
 	struct rt_rule_4 *rt;
-	uint32_t i, j, k;
+	uint32_t i, j, k, n;
 	int ret = 0;
 	struct rte_lpm	*lpm = NULL;
 	struct rte_lpm_config lpm_conf;
@@ -926,9 +926,10 @@ run_v4(void)
 	}
 
 	acc = 0;
-	for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
 		start = rte_rdtsc_precise();
-		ret = rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, BURST_SZ);
+		ret = rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
 		acc += rte_rdtsc_precise() - start;
 		if (ret != 0) {
 			printf("FIB lookup fails, err %d\n", ret);
@@ -939,10 +940,10 @@ run_v4(void)
 
 	if (config.flags & CMP_FLAG) {
 		acc = 0;
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
 			start = rte_rdtsc_precise();
-			ret = rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh,
-				BURST_SZ);
+			ret = rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
 			acc += rte_rdtsc_precise() - start;
 			if (ret != 0) {
 				printf("LPM lookup fails, err %d\n", ret);
@@ -951,10 +952,11 @@ run_v4(void)
 		}
 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
 
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-			rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, BURST_SZ);
-			rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, BURST_SZ);
-			for (j = 0; j < BURST_SZ; j++) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
+			rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
+			rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
+			for (j = 0; j < n; j++) {
 				struct rte_lpm_tbl_entry *tbl;
 				tbl = (struct rte_lpm_tbl_entry *)&lpm_nh[j];
 				if ((fib_nh[j] != tbl->next_hop) &&
@@ -1023,7 +1025,7 @@ run_v6(void)
 	struct rte_fib6 *fib;
 	struct rte_fib6_conf conf = {0};
 	struct rt_rule_6 *rt;
-	uint32_t i, j, k;
+	uint32_t i, j, k, n;
 	int ret = 0;
 	struct rte_lpm6	*lpm = NULL;
 	struct rte_lpm6_config lpm_conf;
@@ -1121,10 +1123,11 @@ run_v6(void)
 	}
 
 	acc = 0;
-	for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
 		start = rte_rdtsc_precise();
 		ret = rte_fib6_lookup_bulk(fib, &tbl6[i],
-			fib_nh, BURST_SZ);
+			fib_nh, n);
 		acc += rte_rdtsc_precise() - start;
 		if (ret != 0) {
 			printf("FIB lookup fails, err %d\n", ret);
@@ -1135,11 +1138,12 @@ run_v6(void)
 
 	if (config.flags & CMP_FLAG) {
 		acc = 0;
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
 			start = rte_rdtsc_precise();
 			ret = rte_lpm6_lookup_bulk_func(lpm,
 				&tbl6[i],
-				lpm_nh, BURST_SZ);
+				lpm_nh, n);
 			acc += rte_rdtsc_precise() - start;
 			if (ret != 0) {
 				printf("LPM lookup fails, err %d\n", ret);
@@ -1148,14 +1152,15 @@ run_v6(void)
 		}
 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
 
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN((uint32_t)BURST_SZ, config.nb_lookup_ips - i);
 			rte_fib6_lookup_bulk(fib,
 				&tbl6[i],
-				fib_nh, BURST_SZ);
+				fib_nh, n);
 			rte_lpm6_lookup_bulk_func(lpm,
 				&tbl6[i],
-				lpm_nh, BURST_SZ);
-			for (j = 0; j < BURST_SZ; j++) {
+				lpm_nh, n);
+			for (j = 0; j < n; j++) {
 				if ((fib_nh[j] != (uint32_t)lpm_nh[j]) &&
 						!((lpm_nh[j] == -1) &&
 						(fib_nh[j] == def_nh))) {
