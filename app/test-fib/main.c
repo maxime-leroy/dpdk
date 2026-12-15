@@ -913,8 +913,7 @@ run_v4(void)
 
 	if (config.flags & CMP_FLAG) {
 		lpm_conf.max_rules = config.nb_routes * 2;
-		lpm_conf.number_tbl8s = RTE_MAX(conf.dir24_8.num_tbl8,
-			config.tbl8);
+		lpm_conf.number_tbl8s = config.tbl8;
 
 		lpm = rte_lpm_create("test_lpm", -1, &lpm_conf);
 		if (lpm == NULL) {
@@ -1109,8 +1108,7 @@ run_v6(void)
 
 	if (config.flags & CMP_FLAG) {
 		lpm_conf.max_rules = config.nb_routes * 2;
-		lpm_conf.number_tbl8s = RTE_MAX(conf.trie.num_tbl8,
-			config.tbl8);
+		lpm_conf.number_tbl8s = config.tbl8;
 
 		lpm = rte_lpm6_create("test_lpm", -1, &lpm_conf);
 		if (lpm == NULL) {
