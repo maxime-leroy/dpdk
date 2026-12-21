@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <errno.h>
+#include <sys/queue.h>
 
 #include <eal_export.h>
 #include <rte_common.h>
@@ -452,6 +453,131 @@ rte_rcu_qsbr_dq_delete(struct rte_rcu_qsbr_dq *dq)
 	rte_free(dq);
 
 	return 0;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_init, 27.03)
+int
+rte_rcu_qsbr_list_init(struct rte_rcu_qsbr_list *list, struct rte_rcu_qsbr *v,
+		       rte_rcu_qsbr_list_free_t free_fn, void *arg)
+{
+	if (list == NULL || free_fn == NULL) {
+		rte_errno = EINVAL;
+		return 1;
+	}
+
+	memset(list, 0, sizeof(*list));
+	STAILQ_INIT(&list->objs);
+	list->v = v;
+	list->free_fn = free_fn;
+	list->free_arg = arg;
+
+	return 0;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_add, 27.03)
+void
+rte_rcu_qsbr_list_add(struct rte_rcu_qsbr_list *list,
+		      struct rte_rcu_qsbr_list_node *node)
+{
+	STAILQ_INSERT_TAIL(&list->objs, node, next);
+	list->nb_objs++;
+	list->nb_open_objs++;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_seal, 27.03)
+void
+rte_rcu_qsbr_list_seal(struct rte_rcu_qsbr_list *list)
+{
+	struct rte_rcu_qsbr_list_batch *b;
+
+	if (list->nb_open_objs == 0)
+		return;
+
+	if (list->nb_batches < RTE_RCU_QSBR_LIST_BATCHES) {
+		b = &list->batch[list->nb_batches];
+		b->nb_objs = 0;
+		list->nb_batches++;
+	} else {
+		/* A later token is always safe: the newest batch waits longer. */
+		b = &list->batch[RTE_RCU_QSBR_LIST_BATCHES - 1];
+	}
+
+	/* The objects are unreachable: readers quiescent after this are done. */
+	b->token = list->v != NULL ? rte_rcu_qsbr_start(list->v) : 0;
+	b->nb_objs += list->nb_open_objs;
+	list->nb_open_objs = 0;
+}
+
+/* Free the nb_objs oldest objects. */
+static void
+list_free_objs(struct rte_rcu_qsbr_list *list, uint64_t nb_objs)
+{
+	struct rte_rcu_qsbr_list_node *node;
+	uint64_t i;
+
+	for (i = 0; i < nb_objs; i++) {
+		node = STAILQ_FIRST(&list->objs);
+
+		/* The callback may reuse the link: unlink the object first. */
+		STAILQ_REMOVE_HEAD(&list->objs, next);
+		list->free_fn(list->free_arg, node);
+	}
+
+	list->nb_objs -= nb_objs;
+}
+
+/* Free the objects of the oldest batch, which is then dropped. */
+static uint64_t
+list_free_oldest(struct rte_rcu_qsbr_list *list)
+{
+	uint64_t freed = list->batch[0].nb_objs;
+
+	list_free_objs(list, freed);
+	list->nb_batches--;
+	memmove(&list->batch[0], &list->batch[1],
+		list->nb_batches * sizeof(list->batch[0]));
+	return freed;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_reclaim, 27.03)
+uint64_t
+rte_rcu_qsbr_list_reclaim(struct rte_rcu_qsbr_list *list)
+{
+	uint64_t freed = 0;
+
+	while (list->nb_batches > 0) {
+		if (list->v != NULL &&
+		    rte_rcu_qsbr_check(list->v, list->batch[0].token, false) != 1)
+			break;
+
+		freed += list_free_oldest(list);
+	}
+
+	return freed;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_drain, 27.03)
+uint64_t
+rte_rcu_qsbr_list_drain(struct rte_rcu_qsbr_list *list)
+{
+	uint64_t freed = list->nb_objs;
+
+	list_free_objs(list, freed);
+	list->nb_open_objs = 0;
+	list->nb_batches = 0;
+	return freed;
+}
+
+RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_rcu_qsbr_list_synchronize, 27.03)
+uint64_t
+rte_rcu_qsbr_list_synchronize(struct rte_rcu_qsbr_list *list,
+			      unsigned int thread_id)
+{
+	/* The objects are unreachable: readers quiescent after this are done. */
+	if (list->nb_objs > 0 && list->v != NULL)
+		rte_rcu_qsbr_synchronize(list->v, thread_id);
+
+	return rte_rcu_qsbr_list_drain(list);
 }
 
 RTE_EXPORT_SYMBOL(rte_rcu_log_type)

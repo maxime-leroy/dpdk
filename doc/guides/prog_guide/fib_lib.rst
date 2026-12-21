@@ -127,6 +127,112 @@ An entry in a tbl8 contains the following fields:
 * 1 bit indicating if the lookup should proceed inside the tbl8.
 
 
+Path-compressed trie
+~~~~~~~~~~~~~~~~~~~~
+
+This algorithm is available for IPv4 and IPv6, with the same code for both.
+It will be used if the ``RTE_FIB_PCTRIE`` or ``RTE_FIB6_PCTRIE`` type
+is configured as the dataplane algorithm on FIB creation.
+
+The address is read as a string of bytes in network order.
+The first ``root_bits`` bits index a root array,
+then the lookup goes through nodes of two kinds:
+
+group
+   An array of 256 entries indexed by the next byte of the address.
+
+skip
+   The address bytes that all the routes below have in common.
+   A lookup compares them in one step; when they differ,
+   it returns the next hop of the longest route ending before the first byte
+   that differs.
+   A route that ends between two of these bytes does not cut the skip:
+   the skip becomes a wide skip, of 192 bytes instead of 64,
+   which keeps that next hop for each of its bytes.
+
+Every entry is 64 bits long and holds either a next hop
+(the 54-bit next hop ID and the length of the route it belongs to),
+or a pointer to a group or a skip.
+A next hop is written to every entry its route covers,
+so a lookup never goes back up.
+A route that has the next hop of its covering route is not written:
+the lookups find that next hop above it.
+An update of the covering route takes longer
+when it shows or hides many routes.
+The flag ``RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION`` of the configuration
+turns this compression by next hop off: every route is written.
+The shape of the structure only depends on the routes written:
+it does not depend on the order of the updates.
+A host route below a covering route costs one skip
+instead of a chain of 256-entry groups.
+
+The configuration is given by ``pctrie`` in ``rte_fib_conf``
+or ``rte_fib6_conf``, a ``struct rte_fib_pctrie_conf``
+whose zeroes give the defaults:
+
+``max_size``
+   The limit, in kB, of the memory of the nodes, or 0 for none.
+   Without a limit, the FIB takes what its routes need from the EAL heap.
+   A limit keeps memory of that heap for its other users.
+
+``flags``
+   ``RTE_FIB_PCTRIE_F_NO_NH_COMPRESSION`` writes every route, or 0.
+
+``root_bits``
+   The number of address bits indexing the root array: 8, 16 or 24,
+   or 0 for the default, 24 bits.
+   The root array takes 8 bytes per entry.
+
+The FIB takes memory by chunks of 16 groups, 256 skips or 16 wide skips,
+about 33 KB, 16 KB and 3 KB, when nodes are needed,
+up to its limit if any.
+The limit counts the chunks of every kind, full or not:
+an add can fail with ``-ENOSPC`` while another kind has free nodes.
+It gives back the chunks whose nodes are all free,
+but one of each kind and those holding the nodes the deletes may need,
+with a margin of half the nodes of a chunk, so that routes that come and go
+do not take and give back a chunk at each update.
+An add that is refused a chunk first gives back that margin
+and the chunks kept for later, of every kind, then asks again.
+Nodes are never moved: a chunk keeps its memory while one of its nodes is in use.
+Nodes removed while lookups may still read them
+keep their chunk until an update finds that the readers
+have reported a quiescent state:
+until then, an add can fail with ``-ENOSPC`` at the limit.
+The FIB owns the nodes that all its routes would take if none were hidden,
+a skip for each of their groups,
+and a wide skip for each route that can end inside a skip,
+so that showing a hidden route never fails
+when its covering route goes or changes its next hop.
+It does not give their memory back, even when few of them are in use.
+An add leaves the FIB unchanged when the FIB cannot own
+the nodes of the new route and keep free, on top of them,
+the nodes of the largest add, 2 groups, 3 skips and 2 wide skips.
+It fails with ``-ENOSPC`` when the FIB is at its limit,
+and with ``-ENOMEM`` when the memory of a chunk cannot be taken.
+Deletes and next hop changes never fail for lack of memory.
+
+With an RCU QSBR variable attached by ``rte_fib_rcu_qsbr_add()``
+or ``rte_fib6_rcu_qsbr_add()``, the nodes removed by an update wait
+in a deferred free list of the RCU library until the readers report
+a quiescent state, and are never dropped.
+A later update takes them back.
+When an update lacks free nodes and the FIB cannot take a chunk
+(it is at its limit, or the memory cannot be taken),
+the update blocks until the readers report a quiescent state
+and the removed nodes are free again,
+also in the ``RTE_FIB_QSBR_MODE_DQ`` mode.
+The ``dq_size``, ``reclaim_thd`` and ``reclaim_max`` fields are not used.
+An update may wait for the readers, whatever the RCU mode:
+the thread that updates a FIB must not be an online reader
+of its RCU QSBR variable.
+
+Without an RCU QSBR variable, a node removed by an update
+is free again before the update returns, and may be reused or given back:
+no lookup may run on the FIB while it is updated.
+A lookup would read freed memory.
+
+
 Use cases
 ---------
 

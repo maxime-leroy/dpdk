@@ -1805,6 +1805,14 @@ F: doc/guides/prog_guide/fib_lib.rst
 F: app/test/test_fib*
 F: app/test-fib/
 
+FIB path-compressed trie
+M: Maxime Leroy <maxime@leroys.fr>
+F: lib/fib/pctrie*
+F: lib/fib/fib_chunks*
+F: lib/fib/rte_fib_pctrie.h
+F: app/test/test_fib_pctrie.c
+F: app/test/test_fib_chunks.c
+
 Traffic metering
 M: Cristian Dumitrescu <cristian.dumitrescu@intel.com>
 F: lib/meter/

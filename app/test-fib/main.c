@@ -16,6 +16,7 @@
 #include <rte_os_shim.h>
 #include <rte_fib.h>
 #include <rte_fib6.h>
+#include <rte_fib_pctrie.h>
 
 #ifndef LINE_MAX
 /* On Linux this constant is defined in limits.h, but not on Windows */
@@ -39,6 +40,7 @@
 #define	DEF_LOOKUP_IPS_NUM	0x100000
 #define BURST_SZ		64
 #define DEFAULT_LPM_TBL8	100000U
+#define KB_PER_MB		1024
 
 #define CMP_FLAG		(1 << 0)
 #define CMP_ALL_FLAG		(1 << 1)
@@ -46,7 +48,8 @@
 #define FIB_RIB_TYPE		(1 << 3)
 #define FIB_V4_DIR_TYPE		(1 << 4)
 #define FIB_V6_TRIE_TYPE	(1 << 4)
-#define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE)
+#define FIB_PCTRIE_TYPE		(1 << 5)
+#define FIB_TYPE_MASK		(FIB_RIB_TYPE|FIB_V4_DIR_TYPE|FIB_V6_TRIE_TYPE|FIB_PCTRIE_TYPE)
 #define SHUFFLE_FLAG		(1 << 7)
 #define DRY_RUN_FLAG		(1 << 8)
 
@@ -86,11 +89,15 @@ static struct {
 	uint8_t		rnd_lookup_ips_ratio;
 	uint8_t		print_fract;
 	uint8_t		lookup_fn;
+	uint8_t		root_bits;
+	uint32_t	pctrie_mb;
+	uint32_t	burst;
 } config = {
 	.routes_file = NULL,
 	.lookup_ips_file = NULL,
 	.nb_routes = DEF_ROUTES_NUM,
 	.nb_lookup_ips = DEF_LOOKUP_IPS_NUM,
+	.burst = BURST_SZ,
 	.nb_lookup_ips_rnd = 0,
 	.nb_routes_per_depth = {0},
 	.flags = FIB_V4_DIR_TYPE,
@@ -142,15 +149,28 @@ get_fib_type(void)
 	if (config.flags & IPV6_FLAG) {
 		if ((config.flags & FIB_TYPE_MASK) == FIB_V6_TRIE_TYPE)
 			return RTE_FIB6_TRIE;
+		else if ((config.flags & FIB_TYPE_MASK) == FIB_PCTRIE_TYPE)
+			return RTE_FIB6_PCTRIE;
 		else
 			return RTE_FIB6_DUMMY;
 	} else {
 		if ((config.flags & FIB_TYPE_MASK) == FIB_V4_DIR_TYPE)
 			return RTE_FIB_DIR24_8;
+		if ((config.flags & FIB_TYPE_MASK) == FIB_PCTRIE_TYPE)
+			return RTE_FIB_PCTRIE;
 		if ((config.flags & FIB_TYPE_MASK) == FIB_RIB_TYPE)
 			return RTE_FIB_DUMMY;
 	}
 	return -1;
+}
+
+static void
+get_pctrie_conf(struct rte_fib_pctrie_conf *pctrie_conf)
+{
+	*pctrie_conf = (struct rte_fib_pctrie_conf){
+		.max_size = config.pctrie_mb * KB_PER_MB,
+		.root_bits = config.root_bits,
+	};
 }
 
 static int
@@ -617,13 +637,20 @@ print_usage(void)
 		"[-b <fib algorithm>]\n\tavailable options for ipv4\n"
 		"\t\trib - RIB based FIB\n"
 		"\t\tdir - DIR24_8 based FIB\n"
+		"\t\tpctrie - path-compressed trie based FIB\n"
 		"\tavailable options for ipv6:\n"
 		"\t\trib - RIB based FIB\n"
 		"\t\ttrie - TRIE based FIB\n"
+		"\t\tpctrie - path-compressed trie based FIB\n"
 		"defaults are: dir for ipv4 and trie for ipv6\n"
 		"[-e <entry size (valid only for dir and trie fib types): "
 		"1/2/4/8 (default 4)>]\n"
 		"[-g <number of tbl8's for dir24_8 or trie FIBs>]\n"
+		"[-k <root bits for pctrie FIBs: 8/16/24 "
+		"(default 24)>]\n"
+		"[-p <limit of the memory of the pctrie nodes in MB "
+		"(default none)>]\n"
+		"[-B <addresses per lookup call, 1 to 64 (default 64)>]\n"
 		"[-w <path to the file to dump routing table>]\n"
 		"[-u <path to the file to dump ip's for lookup>]\n"
 		"[-v <type of lookup function:"
@@ -663,6 +690,12 @@ check_config(void)
 		printf("-e 1 is valid only for ipv4\n");
 		return -1;
 	}
+
+	if (((config.root_bits != 0) || (config.pctrie_mb != 0)) &&
+			((config.flags & FIB_TYPE_MASK) != FIB_PCTRIE_TYPE)) {
+		printf("-k and -p are valid only with -b pctrie\n");
+		return -1;
+	}
 	return 0;
 }
 
@@ -671,8 +704,9 @@ parse_opts(int argc, char **argv)
 {
 	int opt;
 	char *endptr;
+	uint64_t val;
 
-	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:w:u:sv:")) !=
+	while ((opt = getopt(argc, argv, "f:t:n:d:l:r:c6ab:e:g:k:p:w:u:sv:B:")) !=
 			-1) {
 		switch (opt) {
 		case 'f':
@@ -745,6 +779,9 @@ parse_opts(int argc, char **argv)
 			} else if (strcmp(optarg, "trie") == 0) {
 				config.flags &= ~FIB_TYPE_MASK;
 				config.flags |= FIB_V6_TRIE_TYPE;
+			} else if (strcmp(optarg, "pctrie") == 0) {
+				config.flags &= ~FIB_TYPE_MASK;
+				config.flags |= FIB_PCTRIE_TYPE;
 			} else
 				rte_exit(-EINVAL, "Invalid option -b\n");
 			break;
@@ -763,6 +800,41 @@ parse_opts(int argc, char **argv)
 				print_usage();
 				rte_exit(-EINVAL, "Invalid option -g\n");
 			}
+			break;
+		case 'k':
+			errno = 0;
+			val = strtoull(optarg, &endptr, 10);
+			if ((errno != 0) || (*endptr != '\0') ||
+			    (val != 8 && val != 16 && val != 24)) {
+				print_usage();
+				rte_exit(-EINVAL, "Invalid option -k\n");
+			}
+
+			config.root_bits = val;
+			break;
+		case 'p':
+			errno = 0;
+			val = strtoull(optarg, &endptr, 10);
+
+			/* the size in kB must fit 32 bits */
+			if ((errno != 0) || (*endptr != '\0') || (val == 0) ||
+			    (val > UINT32_MAX / KB_PER_MB)) {
+				print_usage();
+				rte_exit(-EINVAL, "Invalid option -p\n");
+			}
+
+			config.pctrie_mb = val;
+			break;
+		case 'B':
+			errno = 0;
+			val = strtoull(optarg, &endptr, 10);
+			if ((errno != 0) || (*endptr != '\0') || (val == 0) ||
+			    (val > BURST_SZ)) {
+				print_usage();
+				rte_exit(-EINVAL, "Invalid option -B\n");
+			}
+
+			config.burst = val;
 			break;
 		case 'v':
 			if ((strcmp(optarg, "s1") == 0) ||
@@ -823,7 +895,7 @@ run_v4(void)
 	struct rte_fib *fib;
 	struct rte_fib_conf conf = {0};
 	struct rt_rule_4 *rt;
-	uint32_t i, j, k;
+	uint32_t i, j, k, n;
 	int ret = 0;
 	struct rte_lpm	*lpm = NULL;
 	struct rte_lpm_config lpm_conf;
@@ -851,6 +923,8 @@ run_v4(void)
 		conf.dir24_8.nh_sz = rte_ctz32(config.ent_sz);
 		conf.dir24_8.num_tbl8 = RTE_MIN(config.tbl8,
 			get_max_nh(conf.dir24_8.nh_sz));
+	} else if (conf.type == RTE_FIB_PCTRIE) {
+		get_pctrie_conf(&conf.pctrie);
 	}
 
 	fib = rte_fib_create("test", -1, &conf);
@@ -898,8 +972,7 @@ run_v4(void)
 
 	if (config.flags & CMP_FLAG) {
 		lpm_conf.max_rules = config.nb_routes * 2;
-		lpm_conf.number_tbl8s = RTE_MAX(conf.dir24_8.num_tbl8,
-			config.tbl8);
+		lpm_conf.number_tbl8s = config.tbl8;
 
 		lpm = rte_lpm_create("test_lpm", -1, &lpm_conf);
 		if (lpm == NULL) {
@@ -925,36 +998,37 @@ run_v4(void)
 		}
 	}
 
-	acc = 0;
-	for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-		start = rte_rdtsc_precise();
-		ret = rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, BURST_SZ);
-		acc += rte_rdtsc_precise() - start;
+	/* timed as a whole: a small burst would time the timer */
+	start = rte_rdtsc_precise();
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+		ret = rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
 		if (ret != 0) {
 			printf("FIB lookup fails, err %d\n", ret);
 			return -ret;
 		}
 	}
+	acc = rte_rdtsc_precise() - start;
 	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
 
 	if (config.flags & CMP_FLAG) {
-		acc = 0;
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-			start = rte_rdtsc_precise();
-			ret = rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh,
-				BURST_SZ);
-			acc += rte_rdtsc_precise() - start;
+		start = rte_rdtsc_precise();
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+			ret = rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
 			if (ret != 0) {
 				printf("LPM lookup fails, err %d\n", ret);
 				return -ret;
 			}
 		}
+		acc = rte_rdtsc_precise() - start;
 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
 
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-			rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, BURST_SZ);
-			rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, BURST_SZ);
-			for (j = 0; j < BURST_SZ; j++) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
+			rte_fib_lookup_bulk(fib, tbl4 + i, fib_nh, n);
+			rte_lpm_lookup_bulk(lpm, tbl4 + i, lpm_nh, n);
+			for (j = 0; j < n; j++) {
 				struct rte_lpm_tbl_entry *tbl;
 				tbl = (struct rte_lpm_tbl_entry *)&lpm_nh[j];
 				if ((fib_nh[j] != tbl->next_hop) &&
@@ -1023,7 +1097,7 @@ run_v6(void)
 	struct rte_fib6 *fib;
 	struct rte_fib6_conf conf = {0};
 	struct rt_rule_6 *rt;
-	uint32_t i, j, k;
+	uint32_t i, j, k, n;
 	int ret = 0;
 	struct rte_lpm6	*lpm = NULL;
 	struct rte_lpm6_config lpm_conf;
@@ -1052,6 +1126,8 @@ run_v6(void)
 		conf.trie.nh_sz = rte_ctz32(config.ent_sz);
 		conf.trie.num_tbl8 = RTE_MIN(config.tbl8,
 			get_max_nh(conf.trie.nh_sz));
+	} else if (conf.type == RTE_FIB6_PCTRIE) {
+		get_pctrie_conf(&conf.pctrie);
 	}
 
 	fib = rte_fib6_create("test", -1, &conf);
@@ -1093,8 +1169,7 @@ run_v6(void)
 
 	if (config.flags & CMP_FLAG) {
 		lpm_conf.max_rules = config.nb_routes * 2;
-		lpm_conf.number_tbl8s = RTE_MAX(conf.trie.num_tbl8,
-			config.tbl8);
+		lpm_conf.number_tbl8s = config.tbl8;
 
 		lpm = rte_lpm6_create("test_lpm", -1, &lpm_conf);
 		if (lpm == NULL) {
@@ -1120,42 +1195,44 @@ run_v6(void)
 		}
 	}
 
-	acc = 0;
-	for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-		start = rte_rdtsc_precise();
+	/* timed as a whole: a small burst would time the timer */
+	start = rte_rdtsc_precise();
+	for (i = 0; i < config.nb_lookup_ips; i += n) {
+		n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
 		ret = rte_fib6_lookup_bulk(fib, &tbl6[i],
-			fib_nh, BURST_SZ);
-		acc += rte_rdtsc_precise() - start;
+			fib_nh, n);
 		if (ret != 0) {
 			printf("FIB lookup fails, err %d\n", ret);
 			return -ret;
 		}
 	}
+	acc = rte_rdtsc_precise() - start;
 	printf("AVG FIB lookup %.1f\n", (double)acc / (double)i);
 
 	if (config.flags & CMP_FLAG) {
-		acc = 0;
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
-			start = rte_rdtsc_precise();
+		start = rte_rdtsc_precise();
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
 			ret = rte_lpm6_lookup_bulk_func(lpm,
 				&tbl6[i],
-				lpm_nh, BURST_SZ);
-			acc += rte_rdtsc_precise() - start;
+				lpm_nh, n);
 			if (ret != 0) {
 				printf("LPM lookup fails, err %d\n", ret);
 				return -ret;
 			}
 		}
+		acc = rte_rdtsc_precise() - start;
 		printf("AVG LPM lookup %.1f\n", (double)acc / (double)i);
 
-		for (i = 0; i < config.nb_lookup_ips; i += BURST_SZ) {
+		for (i = 0; i < config.nb_lookup_ips; i += n) {
+			n = RTE_MIN(config.burst, config.nb_lookup_ips - i);
 			rte_fib6_lookup_bulk(fib,
 				&tbl6[i],
-				fib_nh, BURST_SZ);
+				fib_nh, n);
 			rte_lpm6_lookup_bulk_func(lpm,
 				&tbl6[i],
-				lpm_nh, BURST_SZ);
-			for (j = 0; j < BURST_SZ; j++) {
+				lpm_nh, n);
+			for (j = 0; j < n; j++) {
 				if ((fib_nh[j] != (uint32_t)lpm_nh[j]) &&
 						!((lpm_nh[j] == -1) &&
 						(fib_nh[j] == def_nh))) {

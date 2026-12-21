@@ -55,6 +55,25 @@ New Features
      Also, make sure to start the actual text at the margin.
      =======================================================
 
+* **Added deferred free list to the RCU library.**
+
+  Added the ``rte_rcu_qsbr_list_*`` API: a list of removed objects
+  waiting for their readers, chained through a link embedded in the objects.
+  It has no size limit, so adding an object never fails,
+  and the objects removed by one update share a single grace period.
+
+* **Added path-compressed trie to the FIB library.**
+
+  Added the ``RTE_FIB_PCTRIE`` and ``RTE_FIB6_PCTRIE`` dataplane types,
+  one implementation for IPv4 and IPv6.
+  By default a FIB takes a root array of 128 MB,
+  as the first level of DIR24_8 and TRIE with 8-byte next hops;
+  ``root_bits`` brings it down to 512 KB or 2 KB.
+  A host route costs one 64-byte node instead of a chain of 256-entry groups,
+  and a route with the next hop of its covering route is not written.
+  The memory of the nodes is taken when they are needed
+  and given back when the routes that need it are deleted.
+
 
 Removed Items
 -------------
