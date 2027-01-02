@@ -277,3 +277,45 @@ This design has several advantages over currently known methods.
    performance.
 #. The client library has better control over the resources. For example: the client
    library can attempt to reclaim when it has run out of resources.
+
+Deferred free list
+~~~~~~~~~~~~~~~~~~
+
+The FIFO of the resource reclamation framework has a size given at creation:
+when it is full, the writer has to wait or to fail.
+A writer that knows how many objects can wait at most sizes the FIFO for them.
+A deferred free list is for a writer that does not: it has no size limit.
+It is chained through a link embedded in each removed object,
+``struct rte_rcu_qsbr_list_node``, placed in bytes of the object
+that its readers never read.
+Adding an object never fails and never waits.
+
+The writer uses it as follows:
+
+#. ``rte_rcu_qsbr_list_init()`` binds the list to a QS variable
+   and to the callback that frees one object.
+   A writer that removes objects of several kinds
+   finds the kind from the object, or uses one list per kind.
+
+#. After it has removed objects from the data structure,
+   the writer gives each of them to ``rte_rcu_qsbr_list_add()``.
+
+#. ``rte_rcu_qsbr_list_seal()`` closes the batch of the objects added so far.
+   A batch starts a single grace period for all its objects.
+   The list tracks two sealed batches;
+   a further batch joins the newest one, which then waits for the new grace period.
+
+#. ``rte_rcu_qsbr_list_reclaim()`` frees, oldest first, the batches
+   whose grace period is over. It never waits.
+
+#. ``rte_rcu_qsbr_list_synchronize()`` waits for the readers and frees every object.
+   It returns at once when the list is empty.
+   A caller that is itself an online reader passes its thread ID,
+   as for ``rte_rcu_qsbr_synchronize()``.
+
+#. ``rte_rcu_qsbr_list_drain()`` frees every object without waiting,
+   when no reader can hold them any more,
+   for example once the data structure they were removed from is destroyed.
+
+A list is bound to one QS variable and is not thread safe:
+its writers must be serialized.

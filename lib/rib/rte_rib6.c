@@ -432,6 +432,68 @@ rte_rib6_node_has_children(const struct rte_rib6_node *node)
 	return node->left != NULL || node->right != NULL;
 }
 
+/* The top of the nodes within ip/depth, searched from the node cur down. */
+static struct rte_rib6_node *
+first_node_within(struct rte_rib6_node *cur, const struct rte_ipv6_addr *ip,
+		  uint8_t depth)
+{
+	while (cur != NULL && cur->depth < depth) {
+		if (!rte_ipv6_addr_eq_prefix(ip, &cur->ip, cur->depth))
+			return NULL;
+
+		cur = get_nxt_node(cur, ip);
+	}
+
+	if (cur == NULL || !rte_ipv6_addr_eq_prefix(ip, &cur->ip, depth))
+		return NULL;
+
+	return cur;
+}
+
+/*
+ * The depth of struct rte_rib6_below from the top of the nodes within ip/depth,
+ * and in *ip an address with that prefix.
+ */
+static int
+below_len(const struct rte_rib6_node *cur, uint8_t depth,
+	  struct rte_ipv6_addr *ip)
+{
+	const struct rte_rib6_node *below = cur;
+
+	if (cur->depth == depth) {
+		/* routes on both sides of the next bit share depth bits only */
+		if (cur->left != NULL && cur->right != NULL) {
+			*ip = cur->ip;
+			return depth;
+		}
+
+		below = cur->left != NULL ? cur->left : cur->right;
+		if (below == NULL)
+			return RIB_BELOW_NONE;
+	}
+
+	/* the routes below a node all extend its prefix */
+	*ip = below->ip;
+	return below->depth;
+}
+
+RTE_EXPORT_INTERNAL_SYMBOL(rte_rib6_get_below_path)
+void
+rte_rib6_get_below_path(const struct rte_rib6 *rib,
+			const struct rte_ipv6_addr *ip, uint8_t depth, uint8_t step,
+			unsigned int nb_prefixes, struct rte_rib6_below *below)
+{
+	struct rte_rib6_node *cur = rib->tree;
+	unsigned int i;
+
+	/* the top of the nodes within a prefix is at or below the previous one */
+	for (i = 0; i < nb_prefixes; i++, depth += step) {
+		cur = first_node_within(cur, ip, depth);
+		below[i].depth = cur != NULL ?
+				 below_len(cur, depth, &below[i].ip) : RIB_BELOW_NONE;
+	}
+}
+
 RTE_EXPORT_INTERNAL_SYMBOL(rte_rib6_get_parent)
 struct rte_rib6_node *
 rte_rib6_get_parent(const struct rte_rib6_node *node)

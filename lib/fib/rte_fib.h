@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <rte_common.h>
+#include <rte_fib_pctrie.h>
 #include <rte_rcu_qsbr.h>
 
 #ifdef __cplusplus
@@ -49,7 +50,8 @@ enum rte_fib_qsbr_mode {
 /** Type of FIB struct */
 enum rte_fib_type {
 	RTE_FIB_DUMMY,		/**< RIB tree based FIB */
-	RTE_FIB_DIR24_8		/**< DIR24_8 based FIB */
+	RTE_FIB_DIR24_8,	/**< DIR24_8 based FIB */
+	RTE_FIB_PCTRIE		/**< Path-compressed trie based FIB, see rte_fib_pctrie.h */
 };
 
 /** Modify FIB function */
@@ -108,6 +110,8 @@ struct rte_fib_conf {
 			enum rte_fib_dir24_8_nh_sz nh_sz;
 			uint32_t	num_tbl8;
 		} dir24_8;
+		/** Configuration of RTE_FIB_PCTRIE: zeroes give the defaults. */
+		struct rte_fib_pctrie_conf pctrie;
 	};
 	unsigned int flags; /**< Optional feature flags from RTE_FIB_F_* */
 };
